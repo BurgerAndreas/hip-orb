@@ -1,11 +1,10 @@
-import copy
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from hip_orb.compilation import compiler_candidate
-from hip_orb.model import directed_pair_inputs, HessianHead, Features
+from hip_orb.model import directed_pair_inputs, HessianHead
 
 
 @pytest.mark.parametrize('nedges', [0, 3])

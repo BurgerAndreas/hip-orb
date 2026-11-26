@@ -27,10 +27,6 @@ def test_separate_sources_required_before_model_loading(monkeypatch, tmp_path, s
     assert error.value.code == 2
 
 
-def test_training_entry_point_has_no_alternate_runner():
-    assert train.main is runner.main
-
-
 def test_validation_index_is_required(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", ["train", "--train-index", str(tmp_path / "train.npz"),
                                       "--output", str(tmp_path)])

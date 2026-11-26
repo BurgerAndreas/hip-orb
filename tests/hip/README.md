@@ -16,9 +16,7 @@ Keep tests that protect the following behaviours.
 
 Kernel tests use representative parameter combinations rather than repeating every possible combination of the same boundaries.
 Every assertion and numerical tolerance stays in place.
-The primary kernel suite contains 74 cases, reduced from 178.
 
 Performance measurements remain separate from correctness tests.
 Run throughput, capacity, and accuracy audits whenever runtime code is updated.
-Original test matrices and audit results remain in the workspace's cluster evidence.
 Archived CUDA graph checks remain under `experiments/training_speed_20261021`.

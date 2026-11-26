@@ -7,7 +7,6 @@ import torch
 from torch import nn
 
 from orb_models.common.models.angular import SphericalHarmonics
-from orb_models.common.models.rbf import BesselBasis
 from orb_models.common.models.nn_util import mlp_and_layer_norm
 from hip_orb.radial import make_radial
 

@@ -59,3 +59,16 @@ def test_batched_metrics_match_individual_metrics(n, linear):
         assert row.keys() == expected.keys()
         for key in row:
             assert row[key] == pytest.approx(expected[key], abs=2e-11, rel=2e-11), key
+
+
+def test_linear_and_nonlinear_vibrational_rank():
+    masses = torch.ones(3)
+    linear = torch.tensor([[-1.0, 0, 0], [0.0, 0, 0], [1.0, 0, 0]])
+    bent = linear.clone()
+    bent[1, 1] = 1
+    assert vibrational_basis(linear, masses).shape == (9, 4)
+    assert vibrational_basis(bent, masses).shape == (9, 3)
+    h = torch.eye(9)
+    metrics = hessian_metrics(h, h, bent, masses)
+    assert metrics["mae"] == 0
+    assert abs(metrics["low_subspace_overlap"] - 1) < 1e-5

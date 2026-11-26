@@ -210,116 +210,102 @@ def configure_execution(
         layer.update._state_fused_reductions = fused_reductions
         layer.update._state_fused_activations = fused_mlp_activations
     frozen_half = False
-    if fast:
-        from hip_orb.fused_linear_silu import fused_linear_silu_layers
-        from hip_orb.mixed_precision import LinearPolicy, linear_precision
-        from hip_orb.scaled_mlp import scaled_mlp_layers
-
+    if fast or mixture_backward:
         stack = ExitStack()
         try:
-            if scaled_gradients and compact_activations:
-                stack.enter_context(scaled_mlp_layers(model, fused_reductions=fused_reductions,
-                                                       fused_activations=fused_mlp_activations))
-            stack.enter_context(
-                fused_linear_silu_layers(
-                    model, scaled=scaled_gradients, compact=compact_activations
-                )
-            )
-            # Only detached frozen features use half precision. Trainable
-            # gradients retain FP32, including very small Hessian gradients.
-            if not any(p.requires_grad for p in model.base.model.parameters()):
-                changed = stack.enter_context(
-                    linear_precision(
-                        model,
-                        backbone=LinearPolicy(
-                            "fp16",
-                            include=("base.model.gnn_stacks.*._*mlp.mlp.NN-*",),
-                            activation_dtype="fp16",
-                        ),
+            if fast:
+                from hip_orb.fused_linear_silu import fused_linear_silu_layers
+                from hip_orb.mixed_precision import LinearPolicy, linear_precision
+                from hip_orb.scaled_mlp import scaled_mlp_layers
+
+                if scaled_gradients and compact_activations:
+                    stack.enter_context(scaled_mlp_layers(model, fused_reductions=fused_reductions,
+                                                           fused_activations=fused_mlp_activations))
+                stack.enter_context(
+                    fused_linear_silu_layers(
+                        model, scaled=scaled_gradients, compact=compact_activations
                     )
                 )
-                frozen_half = bool(changed["backbone_layers"])
+                # Only detached frozen features use half precision; trainable gradients stay FP32.
+                if not any(p.requires_grad for p in model.base.model.parameters()):
+                    changed = stack.enter_context(
+                        linear_precision(
+                            model,
+                            backbone=LinearPolicy(
+                                "fp16",
+                                include=("base.model.gnn_stacks.*._*mlp.mlp.NN-*",),
+                                activation_dtype="fp16",
+                            ),
+                        )
+                    )
+                    frozen_half = bool(changed["backbone_layers"])
+            else:
+                from hip_orb.backward_precision import backward_mlp_precision
+
+                stack.enter_context(
+                    backward_mlp_precision(
+                        model, fused_reductions=fused_reductions, weight_only=mixture_weight_only
+                    )
+                )
         except BaseException:
             stack.close()
             raise
         model._execution_context = stack
+    if fast:
         head._join_radial_pairs = head._fused_trainable_pairs = True
         model._dense_message_kernels = True
         if hasattr(head, "orb_feature_adapter"):
             head.orb_feature_adapter._edge_checkpoint_limit = (
                 650_000 if compact_activations else 300_000
             )
-    if mixture_backward:
-        from hip_orb.backward_precision import backward_mlp_precision
-
-        stack = ExitStack()
-        try:
-            stack.enter_context(
-                backward_mlp_precision(
-                    model, fused_reductions=fused_reductions, weight_only=mixture_weight_only
-                )
-            )
-        except BaseException:
-            stack.close()
-            raise
-        model._execution_context = stack
     precision = (
         f"float32-{torch.get_float32_matmul_precision()}"
         if parameter.dtype == torch.float32
         else str(parameter.dtype).removeprefix("torch.")
     )
-    result = {
-        "mode": mode,
-        "backbone_precision": precision,
-        "head_precision": precision,
-        "tensor_training": mode != "eager",
-        "tensor_molecular_graph": bool(model._tensor_graph),
-        "masked_edge_kernel": bool(
-            mode != "eager" and cuda_float32 and find_spec("triton") is not None
-        ),
-        "known_metadata": mode != "eager",
-    }
-    result["fused_rms_norm"] = bool(
-        mode != "eager" and cuda_float32 and fused_norm and find_spec("triton") is not None
-    )
-    result["dense_indexing"] = model._dense_indexing
-    result["aligned_fp32_inputs"] = bool(mode != "eager" and cuda_float32 and aligned_inputs)
-    result.update(
-        fused_fp32_silu=fast,
-        fused_dense_pair_inputs=fast,
-        frozen_backbone_mlp_fp16=frozen_half,
-        edge_checkpoint_limit=(650_000 if compact_activations else 300_000) if fast else 0,
-        scaled_fp16_gradients=bool((fast and scaled_gradients) or mixture_backward),
-        scaled_fp16_activations=bool(fast and scaled_gradients),
-        compact_saved_activations=bool(fast and compact_activations),
-        compact_mlp_kernels=bool(fast and compact_activations and scaled_gradients),
-        fp16_min_rows=16384 if fast and scaled_gradients else None,
-        dense_message_kernels=fast,
-        precision_guard=("fp32-mixture-forward" if hasattr(head, "backbone_mixture") else None),
-    )
-    if frozen_half:
-        result["backbone_precision"] = precision + "+fp16-message-mlps"
-    if fast and scaled_gradients:
-        result["head_precision"] = precision + "+locally-scaled-fp16-mlps"
-    result.update(
-        fp32_forward_scaled_backward=mixture_backward,
-        fp32_backward_activations=mixture_weight_only,
-        fused_gradient_reductions=bool(
-            ((fast and scaled_gradients and compact_activations) or mixture_backward)
-            and fused_reductions
-        ),
-        project_shared_geometry_first=project_shared,
-        fused_affine_readout=head._fused_affine_readout,
-        fused_affine_min_pairs=4096 if head._fused_affine_readout else None,
-        fused_state_inputs=head._fused_state_inputs,
-        fused_mlp_activations=bool(fast and scaled_gradients and compact_activations and fused_mlp_activations),
-    )
+    has_triton = mode != "eager" and cuda_float32 and find_spec("triton") is not None
+    head_precision = precision
     if mixture_backward:
-        result["head_precision"] = precision + (
+        head_precision = precision + (
             "+locally-scaled-fp16-weight-gradients"
             if mixture_weight_only
             else "+locally-scaled-fp16-backward"
         )
-        result["fp16_min_rows"] = 16384
+    elif fast and scaled_gradients:
+        head_precision = precision + "+locally-scaled-fp16-mlps"
+    result = {
+        "mode": mode,
+        "backbone_precision": precision + "+fp16-message-mlps" if frozen_half else precision,
+        "head_precision": head_precision,
+        "tensor_training": mode != "eager",
+        "tensor_molecular_graph": bool(model._tensor_graph),
+        "masked_edge_kernel": bool(has_triton),
+        "known_metadata": mode != "eager",
+        "fused_rms_norm": bool(has_triton and fused_norm),
+        "dense_indexing": model._dense_indexing,
+        "aligned_fp32_inputs": bool(mode != "eager" and cuda_float32 and aligned_inputs),
+        "fused_fp32_silu": fast,
+        "fused_dense_pair_inputs": fast,
+        "frozen_backbone_mlp_fp16": frozen_half,
+        "edge_checkpoint_limit": (650_000 if compact_activations else 300_000) if fast else 0,
+        "scaled_fp16_gradients": bool((fast and scaled_gradients) or mixture_backward),
+        "scaled_fp16_activations": bool(fast and scaled_gradients),
+        "compact_saved_activations": bool(fast and compact_activations),
+        "compact_mlp_kernels": bool(fast and compact_activations and scaled_gradients),
+        "fp16_min_rows": 16384 if (mixture_backward or (fast and scaled_gradients)) else None,
+        "dense_message_kernels": fast,
+        "precision_guard": ("fp32-mixture-forward" if hasattr(head, "backbone_mixture") else None),
+        "fp32_forward_scaled_backward": mixture_backward,
+        "fp32_backward_activations": mixture_weight_only,
+        "fused_gradient_reductions": bool(
+            ((fast and scaled_gradients and compact_activations) or mixture_backward)
+            and fused_reductions
+        ),
+        "project_shared_geometry_first": project_shared,
+        "fused_affine_readout": head._fused_affine_readout,
+        "fused_affine_min_pairs": 4096 if head._fused_affine_readout else None,
+        "fused_state_inputs": head._fused_state_inputs,
+        "fused_mlp_activations": bool(fast and scaled_gradients and compact_activations and fused_mlp_activations),
+    }
     model.execution_config = result
     return result

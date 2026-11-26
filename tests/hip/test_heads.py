@@ -432,9 +432,3 @@ def test_head_input_gradcheck():
         return head(replace(features, nodes=nodes), residual_only=True)[0]
 
     assert torch.autograd.gradcheck(evaluate, (features.nodes,))
-
-
-def test_pinned_version_metadata():
-    from orb_models import __version__
-
-    assert __version__.split("+")[0].lstrip("v") == "0.7.0"

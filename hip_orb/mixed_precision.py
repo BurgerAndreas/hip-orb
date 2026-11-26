@@ -254,22 +254,14 @@ def linear_precision(model, *, head=LinearPolicy(), backbone=LinearPolicy(), inc
                 module.in_features != module.out_features or module.in_features < 512
             ):
                 continue
-            if (
+            is_full_output = (
                 region == "head"
                 and module.out_features == 9
                 and not include_outputs and not explicit
                 and head.dtype != "fp32"
                 and (head.output_dtype == "bf16" or head.activation_dtype == "fp16")
-            ):
-                original = module.forward
-
-                def full_output(self, x):
-                    return F.linear(x.float(), self.weight, self.bias)
-
-                module.forward = MethodType(full_output, module)
-                changed.append((module, original, {}))
-                continue
-            if explicit and policy.dtype == "fp32":
+            )
+            if is_full_output or (explicit and policy.dtype == "fp32"):
                 original = module.forward
 
                 def full_precision(self, x):
@@ -277,7 +269,8 @@ def linear_precision(model, *, head=LinearPolicy(), backbone=LinearPolicy(), inc
 
                 module.forward = MethodType(full_precision, module)
                 changed.append((module, original, {}))
-                stats[region + "_layers"].append(name)
+                if not is_full_output:
+                    stats[region + "_layers"].append(name)
                 continue
             if policy.dtype == "fp32" or (
                 region == "head" and module.out_features == 9 and not include_outputs
