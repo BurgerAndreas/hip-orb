@@ -343,3 +343,35 @@ The later speed update pads odd linear input widths and skips unused derivatives
 of frozen readout inputs. It also adds fused AdamW with explicit trainable-cache
 invalidation. Parameter version counters alone do not detect fused updates in
 this environment. See [SPEED.md](SPEED.md) for deployment and verification.
+
+## A100 verification, 28 November
+
+The trainer default (`execution_mode = "optimized"`, `precision_policy = "float32"`, TF32 matmul) was measured again
+on 1 A100 80 GB (torch 2.10.0) for `configs/train_size_charge_cut12_asr.json` and for the v1 head `cft3000000`.
+
+| Setting (v2 config, same batches, steps 2,000 to 3,000) | ms/update | Speed-up | Skipped updates |
+|---|---|---|---|
+| `eager`, `float32-highest` | 1352.8 | 1.00 | 0 |
+| `eager`, TF32 | 416.3 | 3.25 | 0 |
+| `optimized`, `float32-highest` matmul | 253.4 | 5.34 | 0 |
+| `optimized`, TF32 (default) | 241.6 | 5.60 | 0 |
+| `optimized` + `fp16-message-head` | 242.7 | 5.57 | 0 |
+| `optimized` + `fp16-message-head` + `head_input_fusion = both` | 241.7 | 5.60 | 0 |
+
+A matched fine-tune of `cft3000000` (20,000 steps, same seed and data order, 500 dev structures evaluated in
+`float32-highest`, metrics after mass weighting and Eckart projection) gives the same result for the optimized
+step and for the `float32-highest` eager step:
+
+| Training step | s/step | Eigenvalue MAE | abs cos v1 | Hessian MAE | Skipped steps |
+|---|---|---|---|---|---|
+| eager, `float32-highest` | 0.8025 | 0.02666 | 0.7834 | 0.00396 | 0 |
+| eager, TF32 | 0.2836 | 0.02665 | 0.7849 | 0.00396 | 0 |
+| optimized, TF32 | 0.1721 | 0.02665 | 0.7835 | 0.00396 | 0 |
+
+Decision: the default stays. `fp16-message-head` adds no speed to the optimized mode, and BF16 is less accurate
+in every position. Strict matmul with the optimized mode costs 5 % and reduces the one-step gradient error of a
+short-trained v2 head from 0.073 to 0.007 (relative); the matched fine-tune shows no effect of this error. In the
+default step, 37 % of the GPU time is FP16 tensor-core matrix products and about 30 % is the Triton passes of the
+locally scaled FP16 MLP, so no new kernel was added. Not tested: a long matched run of the v2 config and cached
+backbone features. Full tables and per-structure metric files: `eval_hessians/results/precision_orb_20261128.md` in
+the project folder.
