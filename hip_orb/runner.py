@@ -189,6 +189,11 @@ def main():
     parser.add_argument("--backbone-layer-mix", type=int, default=0)
     parser.add_argument("--checkpoint-context", action="store_true")
     parser.add_argument("--readout-conditioning", action="store_true")
+    parser.add_argument("--readout-conditioning-mode", choices=("extensive", "intensive_bounded"), default="extensive")
+    parser.add_argument("--readout-envelope", action="store_true",
+                        help="Multiply neural off-diagonal blocks by a smooth cosine cutoff envelope")
+    parser.add_argument("--structural-asr", action="store_true",
+                        help="Enforce exact blockwise acoustic sum rule on neural diagonal blocks by construction")
     parser.add_argument("--readout-state-mode", choices=("none", "concat", "residual"), default="none")
     parser.add_argument("--pair-state-conditioning", choices=("none", "adapter", "residual"), default="none")
     parser.add_argument("--nonlinear-pair-readout", action="store_true")
@@ -386,9 +391,12 @@ def main():
                               radial_log_range=args.radial_log_range, shared_geometry=args.shared_geometry,
                               backbone_layer_mix=args.backbone_layer_mix, checkpoint_context=args.checkpoint_context,
                               readout_conditioning=args.readout_conditioning,
+                              readout_conditioning_mode=args.readout_conditioning_mode,
                               readout_state_mode=args.readout_state_mode,
                               pair_state_conditioning=args.pair_state_conditioning,
                               nonlinear_pair_readout=args.nonlinear_pair_readout,
+                              readout_envelope=args.readout_envelope,
+                              structural_asr=args.structural_asr,
                               orb_message_graph=args.orb_message_graph, **weights)
     execution_config = configure_execution(model, args.execution_mode)
     model.head._radial_only_backward = args.radial_only_backward

@@ -137,13 +137,19 @@ class HessianHead(nn.Module):
                  pair_residual_layers=0, neighbor_pooling=False, translation_projection=False,
                  context_rounds=1, mlp_hidden=None, all_to_all=False,
                  radial_log_range=4.0, shared_geometry=False, checkpoint_context=False,
-                 readout_conditioning=False, readout_state_mode="none",
-                 pair_state_conditioning="none", nonlinear_pair_readout=False):
+                 readout_conditioning=False, readout_conditioning_mode="extensive",
+                 readout_state_mode="none",
+                 pair_state_conditioning="none", nonlinear_pair_readout=False,
+                 readout_envelope=False, structural_asr=False):
         super().__init__()
         if cutoff is not None and cutoff <= 0:
             raise ValueError("Hessian cutoff must be positive or None")
         if all_to_all and cutoff is not None:
             raise ValueError("All-to-all Hessian graphs cannot have a cutoff")
+        if readout_conditioning_mode not in ("extensive", "intensive_bounded"):
+            raise ValueError("Readout conditioning mode must be extensive or intensive_bounded")
+        if readout_envelope and cutoff is None and radial_features == "log":
+            raise ValueError("Readout envelope requires a positive cutoff or radial_cutoff")
         if radial_features not in ("log", "bessel", "log_gaussian"):
             raise ValueError("Radial features must be log, bessel, or log_gaussian")
         if radial_features == "log_gaussian" and not all_to_all:
@@ -194,6 +200,15 @@ class HessianHead(nn.Module):
         if mlp_hidden != hidden:
             self.config["mlp_hidden"] = mlp_hidden
         self.cutoff = cutoff
+        self.readout_envelope = bool(readout_envelope)
+        self.structural_asr = bool(structural_asr)
+        self.readout_conditioning_mode = readout_conditioning_mode
+        if self.readout_envelope:
+            self.config["readout_envelope"] = True
+        if self.structural_asr:
+            self.config["structural_asr"] = True
+        if readout_conditioning and readout_conditioning_mode != "extensive":
+            self.config["readout_conditioning_mode"] = readout_conditioning_mode
         self.translation_projection = translation_projection
         if translation_projection:
             self.config["translation_projection"] = True
@@ -303,18 +318,30 @@ class HessianHead(nn.Module):
             result = result + self.node_state_correction(torch.cat((inputs, state), dim=-1))
         return result
 
-    def _readout_parameters(self, features):
+    def _readout_parameters(self, features, *, charge_clamp=None):
         if not hasattr(self, "readout_conditioner"):
             return None
         if features.total_charge is None or features.spin_multiplicity is None:
             raise ValueError("Readout conditioning requires total charge and spin multiplicity")
         if features.total_charge.shape != features.sizes.shape or features.spin_multiplicity.shape != features.sizes.shape:
             raise ValueError("Readout conditioning requires one charge and spin per molecule")
-        state = torch.stack((features.total_charge, features.spin_multiplicity - 1), dim=-1)
-        state = state.to(device=features.nodes.device, dtype=features.nodes.dtype) / 4
-        return self.readout_conditioner(state).split(
+        total_charge = features.total_charge.to(device=features.nodes.device, dtype=features.nodes.dtype)
+        spin = (features.spin_multiplicity - 1).to(device=features.nodes.device, dtype=features.nodes.dtype)
+        if self.readout_conditioning_mode == "intensive_bounded":
+            natoms = features.sizes.to(device=features.nodes.device, dtype=features.nodes.dtype).clamp_min(1.0)
+            state = torch.stack((total_charge / natoms, spin / natoms), dim=-1)
+        else:
+            if charge_clamp is not None:
+                limit = float(charge_clamp)
+                total_charge = total_charge.clamp(min=-limit, max=limit)
+            state = torch.stack((total_charge, spin), dim=-1) / 4
+        pair_scale, pair_shift, node_scale, node_shift = self.readout_conditioner(state).split(
             (self.config["hidden"], self.config["hidden"],
              self.node_head[0].in_features, self.node_head[0].in_features), dim=-1)
+        if self.readout_conditioning_mode == "intensive_bounded":
+            pair_scale = torch.tanh(pair_scale)
+            node_scale = torch.tanh(node_scale)
+        return pair_scale, pair_shift, node_scale, node_shift
 
     def forward(self, features: Features, *, residual_only=False, as_tensor=False):
         if as_tensor:
@@ -503,8 +530,17 @@ class HessianHead(nn.Module):
             diagonal = self._read_node(node_inputs, node_state).reshape(-1, 3, 3)
         blocks = (first_blocks + second_blocks.transpose(-1, -2)) * 0.5
         diagonal = (diagonal + diagonal.transpose(-1, -2)) * 0.5
-        if self.cutoff is not None:
+        if self.readout_envelope:
+            env_cutoff = self.cutoff if self.cutoff is not None else self.radial_cutoff
+            env = 0.5 * (torch.cos(torch.pi * distance / env_cutoff) + 1.0)
+            env = env * (distance < env_cutoff).to(distance.dtype)
+            blocks = blocks * env[:, :, None]
+        elif self.cutoff is not None:
             blocks = torch.where((distance < self.cutoff)[:, :, None], blocks, 0)
+        if self.structural_asr:
+            row_sum = blocks.new_zeros((len(features.nodes), 3, 3))
+            row_sum = row_sum.index_add(0, i, blocks).index_add(0, j, blocks.transpose(-1, -2))
+            diagonal = -row_sum
         if not residual_only:
             coulomb, coulomb_diagonal = fixed_charge_blocks(features.positions, charges, i, j,
                                                             features.constant, features.sigma)
@@ -594,13 +630,23 @@ class HessianHead(nn.Module):
             else:
                 blocks = (read_pair(i, j, forward_ids if pair is not None else None) +
                           read_pair(j, i, reverse_ids if pair is not None else None).transpose(-1, -2)) * 0.5
-            node_inputs = torch.cat((nodes, charges[:, None]), dim=-1)
-            if conditioning is not None:
-                scale, shift = conditioning[2:]
-                node_inputs = node_inputs * (1 + scale[molecule]) + shift[molecule]
-            node_state = None if state is None else state[molecule].expand(n, -1)
-            diagonal = self._read_node(node_inputs, node_state).reshape(n, 3, 3)
-            diagonal = (diagonal + diagonal.transpose(-1, -2)) * 0.5
+            if self.readout_envelope:
+                env_cutoff = self.cutoff if self.cutoff is not None else self.radial_cutoff
+                d_kept = (positions[i] - positions[j]).norm(dim=-1)
+                env = 0.5 * (torch.cos(torch.pi * d_kept / env_cutoff) + 1.0) * (d_kept < env_cutoff).to(d_kept.dtype)
+                blocks = blocks * env[:, None, None]
+            if self.structural_asr:
+                row_sum = blocks.new_zeros((n, 3, 3))
+                row_sum = row_sum.index_add(0, i, blocks).index_add(0, j, blocks.transpose(-1, -2))
+                diagonal = -row_sum
+            else:
+                node_inputs = torch.cat((nodes, charges[:, None]), dim=-1)
+                if conditioning is not None:
+                    scale, shift = conditioning[2:]
+                    node_inputs = node_inputs * (1 + scale[molecule]) + shift[molecule]
+                node_state = None if state is None else state[molecule].expand(n, -1)
+                diagonal = self._read_node(node_inputs, node_state).reshape(n, 3, 3)
+                diagonal = (diagonal + diagonal.transpose(-1, -2)) * 0.5
             h = nodes.new_zeros((n, n, 3, 3))
             h[i, j] = blocks
             h[j, i] = blocks.transpose(-1, -2)
@@ -626,8 +672,10 @@ class HIPOrb(nn.Module):
                  all_to_all=False, orb_initialization="pretrained", orb_message_graph="backbone",
                  orb_rounds=1, orb_combine_backbone_edges=False, orb_feature_adapters="none",
                  radial_log_range=4.0, shared_geometry=False, backbone_layer_mix=0,
-                 checkpoint_context=False, readout_conditioning=False, readout_state_mode="none",
-                 pair_state_conditioning="none", nonlinear_pair_readout=False):
+                 checkpoint_context=False, readout_conditioning=False,
+                 readout_conditioning_mode="extensive", readout_state_mode="none",
+                 pair_state_conditioning="none", nonlinear_pair_readout=False,
+                 readout_envelope=False, structural_asr=False):
         super().__init__()
         self.base = base.requires_grad_(False).eval()
         self.adapter = adapter
@@ -636,7 +684,8 @@ class HIPOrb(nn.Module):
                                 pair_residual_layers, neighbor_pooling, translation_projection,
                                 context_rounds, mlp_hidden, all_to_all,
                                 radial_log_range, shared_geometry, checkpoint_context, readout_conditioning,
-                                readout_state_mode, pair_state_conditioning, nonlinear_pair_readout)
+                                readout_conditioning_mode, readout_state_mode, pair_state_conditioning,
+                                nonlinear_pair_readout, readout_envelope, structural_asr)
         self.head.to(next(base.parameters()))
         if orb_rounds < 1 or (not extra_orb_round and orb_rounds != 1):
             raise ValueError("Orb rounds require an enabled extension and a positive count")
@@ -667,8 +716,8 @@ class HIPOrb(nn.Module):
             from hip_orb.orb_extension import DenseOrbEdgeEncoder, make_orb_processor
             if orb_message_graph not in ("backbone", "hessian"):
                 raise ValueError("Orb message graph must be backbone or hessian")
-            if orb_message_graph == "hessian" and not all_to_all:
-                raise ValueError("The dense Orb extension requires the all-to-all Hessian graph")
+            if orb_message_graph == "hessian" and not all_to_all and cutoff is None:
+                raise ValueError("The Hessian-graph Orb extension requires either all_to_all=True or a positive cutoff")
             self.head.orb_message_layer = make_orb_processor(stacks[-1], orb_initialization)
             if orb_rounds > 1:
                 self.head.extra_orb_layers = nn.ModuleList(
@@ -710,16 +759,30 @@ class HIPOrb(nn.Module):
             raise NotImplementedError("HIP analytical Coulomb currently supports molecules only")
         senders, receivers = graph.senders, graph.receivers
         dense_graph = None
+        is_complete_dense = False
         if hasattr(self.head, "orb_distance_encoder"):
             from hip_orb.orb_extension import dense_message_topology
             shape = graph.n_node if sizes is None else sizes
             if hasattr(graph, "_hip_dense_topology"):
                 senders, receivers = graph._hip_dense_topology
+                owners = torch.arange(len(shape), device=senders.device).repeat_interleave(shape.to(senders.device))
+                edge_counts = torch.bincount(owners[senders], minlength=len(shape))
+            elif self.head.cutoff is not None:
+                a, b = dense_message_topology(tuple(shape.tolist()), str(graph.senders.device))
+                pos = graph.node_features["positions"]
+                total = len(pos)
+                bb_keys = graph.senders.long() * total + graph.receivers.long()
+                keep = ((pos[a] - pos[b]).norm(dim=-1) < self.head.cutoff) | torch.isin(a * total + b, bb_keys)
+                senders, receivers = a[keep].contiguous(), b[keep].contiguous()
+                owners = torch.arange(len(shape), device=senders.device).repeat_interleave(shape.to(senders.device))
+                edge_counts = torch.bincount(owners[senders], minlength=len(shape))
             else:
                 senders, receivers = dense_message_topology(tuple(shape.tolist()), str(graph.senders.device))
+                edge_counts = graph.n_node * (graph.n_node - 1)
+                is_complete_dense = True
             dense_graph = copy(graph)
             dense_graph.senders, dense_graph.receivers = senders, receivers
-            dense_graph.n_edge = graph.n_node * (graph.n_node - 1)
+            dense_graph.n_edge = edge_counts
             dense_graph.edge_features = {"vectors": graph.node_features["positions"][receivers] - graph.node_features["positions"][senders]}
         captured, hooks = [], []
         if hasattr(self.head, "backbone_mixture"):
@@ -737,8 +800,14 @@ class HIPOrb(nn.Module):
             cond_nodes, cond_edges = None, None
             if hasattr(self.head, "orb_message_layer"):
                 from orb_models.common.models.nn_util import get_cutoff
-                message_cutoff = (graph.node_features["positions"].new_ones((len(senders), 1))
-                                  if dense_graph is not None else get_cutoff(graph.edge_features["vectors"].norm(dim=-1)))
+                if dense_graph is not None and self.head.cutoff is not None:
+                    d_msg = dense_graph.edge_features["vectors"].norm(dim=-1, keepdim=True)
+                    message_cutoff = 0.5 * (torch.cos(torch.pi * d_msg / self.head.cutoff) + 1.0)
+                    message_cutoff = message_cutoff * (d_msg < self.head.cutoff).to(d_msg.dtype)
+                elif dense_graph is not None:
+                    message_cutoff = graph.node_features["positions"].new_ones((len(senders), 1))
+                else:
+                    message_cutoff = get_cutoff(graph.edge_features["vectors"].norm(dim=-1))
                 conditioner = getattr(self.base.model, "conditioner", None)
                 if conditioner is not None:
                     cond_nodes, cond_edges = conditioner(dense_graph if dense_graph is not None else graph)
@@ -770,7 +839,7 @@ class HIPOrb(nn.Module):
                 geometric = self.head.orb_distance_encoder(vectors)
             edges = (self.head.orb_backbone_edge_residual(
                 geometric, edges, graph.senders, graph.receivers, senders, receivers, len(nodes),
-                dense_sizes=tuple(shape.tolist()) if getattr(self, "_dense_indexing", False) else None)
+                dense_sizes=tuple(shape.tolist()) if (is_complete_dense and getattr(self, "_dense_indexing", False)) else None)
                 if hasattr(self.head, "orb_backbone_edge_residual") else geometric)
             # CPU-prepared lookup IDs refer to the original Orb edges, not this new graph.
             pairs = None
@@ -779,7 +848,7 @@ class HIPOrb(nn.Module):
                 nodes, edges = self.head.orb_feature_adapter(
                     nodes, edges, graph.node_features["atomic_numbers"], charges,
                     graph.node_features["positions"].detach(), senders, receivers)
-            if getattr(self, "_dense_message_kernels", False) and dense_graph is not None:
+            if is_complete_dense and getattr(self, "_dense_message_kernels", False) and dense_graph is not None:
                 from hip_orb.dense_interaction import dense_interaction
                 nodes, edges = dense_interaction(
                     self.head.orb_message_layer, nodes, edges, senders, receivers, message_cutoff,
@@ -807,7 +876,7 @@ class HIPOrb(nn.Module):
             coulomb.direct_coulomb_erf_damping_sigma,
             pairs,
             geometry,
-            dense_graph is not None and getattr(self, "_dense_indexing", False),
+            is_complete_dense and getattr(self, "_dense_indexing", False),
             graph.system_features.get("total_charge"),
             graph.system_features.get("spin_multiplicity"),
             state_embedding,
