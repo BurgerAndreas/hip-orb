@@ -375,3 +375,39 @@ default step, 37 % of the GPU time is FP16 tensor-core matrix products and about
 locally scaled FP16 MLP, so no new kernel was added. Not tested: a long matched run of the v2 config and cached
 backbone features. Full tables and per-structure metric files: `eval_hessians/results/precision_orb_20261128.md` in
 the project folder.
+
+## Single-pass FP16 MLP kernels, 30 November
+
+The three-layer MLP kernels (`hip_orb/scaled_mlp.py`) scaled each FP16 operand with the exact maximum of the tensor.
+The maximum needs its own pass before the cast, so each layer used two memory passes in each direction. The scale
+only has to prevent FP16 overflow, so a bound is sufficient: for `pre = a @ W.T` the largest row norm of the FP16
+operand `a` times the largest row norm of the FP16 weight bounds every element (Cauchy-Schwarz); `|SiLU(z)| <= |z|`
+and `|SiLU'(z)| < 1.1` carry the bound through the activation and its derivative. `_activation_bounded` and
+`_gradient_bounded` apply the activation (or derivative), write the FP16 operand of the next product and the row
+norms for the next bound in one pass. The bound is about one decade above the true maximum; FP16 keeps about seven
+decades below the scale. Parameters, accumulated gradients, norms and losses stay FP32, and checkpoints do not change.
+
+`configure_execution(..., bounded_scales=True)` is the default of the optimized mode. `HIP_ORB_BOUNDED_SCALES=0`
+restores the exact-maximum kernels.
+
+| Test (1 A100) | Exact maximum | Bounded scales | Change |
+|---|---|---|---|
+| Trainer, `configs/train_size_charge_cut12_asr.json`, steps 2,000 to 3,000, 2 runs each (80 GB) | 243.0, 242.9 ms/update | 220.4, 221.5 ms/update | -9.0 % |
+| One training step, short-trained v2 head, same 24 batches (40 GB), TF32 | 254 ms | 222 ms | -12.6 % |
+| Same, `float32-highest` matmul | 261 ms | 234 ms | -10.3 % |
+| Fine-tune of `cft3000000`, 20,000 steps (80 GB) | 0.1684 s/step | 0.1573 s/step | -6.6 % |
+
+Accuracy. One step against the `float32-highest` eager step: gradient relative error 0.0715 (bounded) against 0.0719
+(exact maximum) with TF32, and 0.0065 against 0.0068 with strict matmul; Hessian eigenvalue MAE against the reference
+0.00135 against 0.00136. Matched fine-tune of `cft3000000` (same seed and data order, 500 dev structures, EMA
+weights, evaluation in `float32-highest`, metrics after mass weighting and Eckart projection):
+
+| Training step | Eigenvalue MAE | abs cos v1 | Hessian MAE | Skipped steps |
+|---|---|---|---|---|
+| eager, `float32-highest` (28 November) | 0.02666 | 0.7834 | 0.00396 | 0 |
+| optimized, exact maximum | 0.02666 | 0.7842 | 0.00396 | 0 |
+| optimized, bounded scales | 0.02666 | 0.7842 | 0.00396 | 0 |
+
+The trainer runs had 0 skipped updates in both settings. After this change the default step is 38 % FP16 tensor-core
+matrix products, 18 % the two single-pass kernels, 7 % frozen backbone, and no other operation above 5 %. Not
+tested: a long run of the v2 config to convergence with bounded scales.

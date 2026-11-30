@@ -1,5 +1,6 @@
 """Training execution settings, separate from architecture and checkpoint weights."""
 
+import os
 from contextlib import ExitStack
 from importlib.util import find_spec
 from types import MethodType
@@ -75,6 +76,7 @@ def configure_execution(
     fused_affine=True,
     fused_state_inputs=True,
     fused_mlp_activations=True,
+    bounded_scales=None,
 ):
     """Select execution without changing parameters, graph rules, or checkpoints.
 
@@ -82,6 +84,8 @@ def configure_execution(
     Large MLP matrix products use locally scaled FP16 operands. Mixture heads
     keep native FP32 forward operations and use FP16 only in backward products.
     Selected frozen backbone MLPs use FP16. Norms and losses keep float32.
+    bounded_scales (default on; HIP_ORB_BOUNDED_SCALES=0 turns it off) takes the FP16 scales of the three-layer
+    MLP kernels from norm bounds, so activation and cast run in one pass (PRECISION.md, 30 November).
     Reconfiguration restores the original methods before applying a new mode.
     """
     if mode not in EXECUTION_MODES:
@@ -307,5 +311,13 @@ def configure_execution(
         "fused_state_inputs": head._fused_state_inputs,
         "fused_mlp_activations": bool(fast and scaled_gradients and compact_activations and fused_mlp_activations),
     }
+    if bounded_scales is None:
+        bounded_scales = os.environ.get("HIP_ORB_BOUNDED_SCALES", "1") == "1"
+    bounded = bool(bounded_scales and result["fused_mlp_activations"])
+    if result["compact_mlp_kernels"]:
+        import hip_orb.scaled_mlp as scaled_mlp_module
+
+        scaled_mlp_module.BOUNDED = bounded
+    result["bounded_fp16_scales"] = bounded
     model.execution_config = result
     return result

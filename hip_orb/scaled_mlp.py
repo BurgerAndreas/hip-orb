@@ -89,6 +89,107 @@ def _scaled_activation(PRE, MAXIMUM, BIAS, SAVED, MAX, SIZE, N: tl.constexpr,
     tl.store(MAX + tl.program_id(0), tl.max(tl.where(ids < SIZE, tl.abs(value), 0.0), 0))
 
 
+# Single-pass variant ("bounded scales"). The exact maximum of an activation or gradient needs its own pass over
+# the tensor before the FP16 cast. A rigorous bound from the largest row norm of the FP16 operand and the largest
+# row or column norm of the FP16 weight (Cauchy-Schwarz) is known before the product, so one kernel can apply the
+# activation (or its derivative) and write the FP16 operand of the next product. FP16 keeps about 7 decades below the
+# scale; the bound is typically one decade above the true maximum.
+BOUNDED = False
+
+
+@triton.jit
+def _row_squares(Q, SQ, M, N: tl.constexpr, RM: tl.constexpr, CN: tl.constexpr):
+    row = tl.program_id(0) * RM + tl.arange(0, RM)
+    col = tl.program_id(1) * CN + tl.arange(0, CN)
+    ids = row[:, None] * N + col[None, :]
+    mask = (row[:, None] < M) & (col[None, :] < N)
+    q = tl.load(Q + ids, mask, 0).to(tl.float32)
+    tl.store(SQ + row * tl.cdiv(N, CN) + tl.program_id(1), tl.sum(q * q, 1), row < M)
+
+
+@triton.jit
+def _activation_bounded(PRE, MAXIMUM, BIAS, SAVED, Q, BOUND, SQ, M, N: tl.constexpr,
+                        HAS_BIAS: tl.constexpr, RM: tl.constexpr, CN: tl.constexpr):
+    row = tl.program_id(0) * RM + tl.arange(0, RM)
+    col = tl.program_id(1) * CN + tl.arange(0, CN)
+    ids = row[:, None] * N + col[None, :]
+    mask = (row[:, None] < M) & (col[None, :] < N)
+    scale = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.load(MAXIMUM), 1e-30) / 1024.0)))
+    out = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.load(BOUND), 1e-30) / 1024.0)))
+    z = tl.load(PRE + ids, mask, 0) * scale
+    if HAS_BIAS:
+        z += tl.load(BIAS + col, col < N, 0)[None, :]
+    q = tl.where(mask, z * tl.sigmoid(z) / out, 0.0).to(tl.float16)
+    tl.store(SAVED + ids, tl.minimum(tl.maximum(z, -80.0), 80.0), mask)
+    tl.store(Q + ids, q, mask)
+    qf = q.to(tl.float32)
+    tl.store(SQ + row * tl.cdiv(N, CN) + tl.program_id(1), tl.sum(qf * qf, 1), row < M)
+
+
+@triton.jit
+def _gradient_bounded(PRE, G, MAXIMUM, Q, BOUND, PART, SQ, M, N: tl.constexpr,
+                      WRITE_BIAS: tl.constexpr, RM: tl.constexpr, CN: tl.constexpr):
+    row = tl.program_id(0) * RM + tl.arange(0, RM)
+    col = tl.program_id(1) * CN + tl.arange(0, CN)
+    ids = row[:, None] * N + col[None, :]
+    mask = (row[:, None] < M) & (col[None, :] < N)
+    scale = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.load(MAXIMUM), 1.0e-30) / 1024.0)))
+    out = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.load(BOUND), 1.0e-30) / 1024.0)))
+    z = tl.load(PRE + ids, mask, 0).to(tl.float32)
+    g = tl.load(G + ids, mask, 0) * scale
+    sig = tl.sigmoid(z)
+    v = g * sig * (1.0 + z * (1.0 - sig))
+    q = (v / out).to(tl.float16)
+    tl.store(Q + ids, q, mask)
+    qf = q.to(tl.float32)
+    tl.store(SQ + row * tl.cdiv(N, CN) + tl.program_id(1), tl.sum(qf * qf, 1), row < M)
+    if WRITE_BIAS:
+        tl.store(PART + tl.program_id(0) * N + col, tl.sum(v, 0), col < N)
+
+
+def _scale_of(maximum):
+    return torch.exp2(torch.ceil(torch.log2(maximum.clamp_min(1e-30) / 1024.0)))
+
+
+def _radius(squares):
+    return squares.sum(1).amax().sqrt()
+
+
+def _row_radius(q):
+    m, n = q.shape
+    squares = torch.empty((m, triton.cdiv(n, 128)), device=q.device, dtype=torch.float32)
+    _row_squares[(triton.cdiv(m, 32), triton.cdiv(n, 128))](q, squares, m, n, 32, 128)
+    return _radius(squares)
+
+
+def _activation_one_pass(a, w, b, maximum, radius):
+    """FP16 SiLU(a @ w.T + b) for the next product, its bound and its largest row norm, in one pass."""
+    pre = torch.mm(a, w.T, out_dtype=torch.float32)
+    m, n = pre.shape
+    bound = _scale_of(maximum) * radius * w.float().norm(dim=1).amax()
+    if b is not None:
+        bound = bound + b.abs().amax()
+    bound = (bound * 1.001).float()
+    saved = torch.empty_like(pre, dtype=torch.float16)
+    q = torch.empty_like(saved)
+    squares = pre.new_empty((m, triton.cdiv(n, 128)))
+    _activation_bounded[(triton.cdiv(m, 32), triton.cdiv(n, 128))](
+        pre, maximum, b, saved, q, bound, squares, m, n, b is not None, 32, 128)
+    return q, saved, bound, _radius(squares)
+
+
+def _quantize_one_pass(g, pre, previous, radius, weight, need_bias):
+    """FP16 SiLU derivative times g (= q_next @ weight, unscaled), its bound, bias gradient and row norm."""
+    m, n = g.shape
+    bound = (1.1011 * _scale_of(previous) * radius * weight.float().norm(dim=0).amax()).float()
+    q = torch.empty_like(g, dtype=torch.float16)
+    partial = g.new_empty((triton.cdiv(m, 32), n)) if need_bias else None
+    squares = g.new_empty((m, triton.cdiv(n, 128)))
+    _gradient_bounded[(triton.cdiv(m, 32), triton.cdiv(n, 128))](
+        pre, g, previous, q, bound, partial, squares, m, n, need_bias, 32, 128)
+    return q, bound, (partial.sum(0) if need_bias else None), _radius(squares)
+
+
 def _activation(a, w, b, maximum, *, fused=True):
     if fused:
         pre = torch.mm(a, w.T, out_dtype=torch.float32)
@@ -131,8 +232,13 @@ class _MLP(torch.autograd.Function):
         wh1 = F.pad(w1.half(), (0, pad)) if pad else w1.half()
         wh2 = w2.half()
         wh3 = w3.half()
-        h1, p1, s1 = _activation(a, wh1, b1, sa, fused=fused_activations)
-        h2, p2, s2 = _activation(h1, wh2, b2, s1, fused=fused_activations)
+        ctx.bounded = bool(BOUNDED and fused_activations)
+        if ctx.bounded:
+            h1, p1, s1, r1 = _activation_one_pass(a, wh1, b1, sa, _row_radius(a))
+            h2, p2, s2, _ = _activation_one_pass(h1, wh2, b2, s1, r1)
+        else:
+            h1, p1, s1 = _activation(a, wh1, b1, sa, fused=fused_activations)
+            h2, p2, s2 = _activation(h1, wh2, b2, s1, fused=fused_activations)
         y = _product(h2, wh3.T, s2)
         if b3 is not None:
             y.add_(b3)
@@ -159,14 +265,21 @@ class _MLP(torch.autograd.Function):
         q3, s3, db3 = _quantize(g.reshape(-1, len(w3)).contiguous(), need_bias=needs[6],
                                   fused_parts=ctx.fused_reductions)
         dw3 = _product(q3.T, h2, s3, sh2) if needs[5] else None
+        r3 = _row_radius(q3) if ctx.bounded else None
         raw2 = torch.mm(q3, wh3, out_dtype=torch.float32)
         del q3
-        q2, s2, db2 = _quantize(raw2, p2, s3, needs[4])
+        if ctx.bounded:
+            q2, s2, db2, r2 = _quantize_one_pass(raw2, p2, s3, r3, wh3, needs[4])
+        else:
+            q2, s2, db2 = _quantize(raw2, p2, s3, needs[4])
         del raw2
         dw2 = _product(q2.T, h1, s2, sh1) if needs[3] else None
         raw1 = torch.mm(q2, wh2, out_dtype=torch.float32)
         del q2
-        q1, s1, db1 = _quantize(raw1, p1, s2, needs[2])
+        if ctx.bounded:
+            q1, s1, db1, _ = _quantize_one_pass(raw1, p1, s2, r2, wh2, needs[2])
+        else:
+            q1, s1, db1 = _quantize(raw1, p1, s2, needs[2])
         del raw1
         dw1 = _product(q1.T, a, s1, sa)[:, : x.shape[-1]].contiguous() if needs[1] else None
         dx = _product(q1, wh1, s1)[:, : x.shape[-1]].reshape(x.shape) if needs[0] else None
