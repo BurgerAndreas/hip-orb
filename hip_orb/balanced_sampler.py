@@ -88,7 +88,9 @@ class BalancedBatchSampler(Sampler):
         digest = hashlib.sha256(json.dumps(self.settings, sort_keys=True).encode())
         digest.update(ptr.tobytes())
         digest.update(sizes.tobytes())
-        digest.update(json.dumps([str(p) for p in getattr(dataset, "paths", [])]).encode())
+        digest.update(
+            json.dumps(["/".join(Path(p).parts[-3:]) for p in getattr(dataset, "paths", [])]).encode()
+        )
         self.fingerprint = digest.hexdigest()
         if cache_path is not None and Path(cache_path).exists():
             with np.load(cache_path, allow_pickle=False) as plan:
