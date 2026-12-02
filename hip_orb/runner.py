@@ -452,8 +452,12 @@ def main():
             raise ValueError("Checkpoint learning rate schedule differs")
         if saved.get("augmentation_config", augmentation_config) != augmentation_config:
             raise ValueError("Checkpoint augmentation or consistency settings differ")
-        if saved.get("batching_config", {"mode": "equal"}) != batching_config:
-            raise ValueError("Checkpoint batch plan or batching settings differ")
+        saved_batching = saved.get("batching_config", {"mode": "equal"})
+        if saved_batching != batching_config:
+            s_cmp = {k: v for k, v in saved_batching.items() if k != "fingerprint"}
+            c_cmp = {k: v for k, v in batching_config.items() if k != "fingerprint"}
+            if s_cmp != c_cmp:
+                raise ValueError("Checkpoint batch plan or batching settings differ")
         if saved.get("precision_policy", "float32") != args.precision_policy:
             raise ValueError("Checkpoint precision policy differs")
         if scaler is not None:
