@@ -146,6 +146,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--weights-path", type=Path)
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--init-weights", type=Path,
+                        help="Load only head weights from a prior checkpoint (fresh optimizer/schedule) when --checkpoint is not set")
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--max-hessian-elements", type=int, default=4_000_000)
     parser.add_argument("--batching", choices=("equal", "balanced"), default="equal")
@@ -480,6 +482,13 @@ def main():
         execution_history = saved.get("execution_history", [])
         if not execution_history and saved.get("execution_config"):
             execution_history = [{"global_step": global_step, "config": saved["execution_config"]}]
+    elif args.init_weights:
+        saved = torch.load(args.init_weights, map_location=args.device, weights_only=True)
+        if saved["head_config"] != model.head.config or saved["orb_commit"] != ORB_COMMIT:
+            raise ValueError("Init-weights architecture or Orb base differs")
+        model.head.load_state_dict(saved["head"])
+        print(json.dumps({"event": "init_weights", "source": str(args.init_weights),
+                          "source_step": int(saved.get("global_step", 0))}), flush=True)
     regularization_config = enforce_zero_regularization(model, optimizer)
     if not execution_history or execution_history[-1]["config"] != execution_config:
         execution_history.append({"global_step": global_step, "config": execution_config})
