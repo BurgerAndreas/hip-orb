@@ -540,9 +540,7 @@ def main():
         if saved["head_config"] != model.head.config or saved["orb_commit"] != ORB_COMMIT:
             raise ValueError("Init-weights architecture or Orb base differs")
         model.head.load_state_dict(saved["head"])
-        if args.train_base:
-            if "base" not in saved:
-                raise ValueError("Checkpoint missing base weights for --train-base resume")
+        if args.train_base and "base" in saved:
             model.base.load_state_dict(saved["base"])
         print(json.dumps({"event": "init_weights", "source": str(args.init_weights),
                           "source_step": int(saved.get("global_step", 0))}), flush=True)
