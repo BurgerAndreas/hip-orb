@@ -138,6 +138,11 @@ def configure_execution(
     head._join_radial_pairs = head._fused_trainable_pairs = False
     head._join_context_pairs = False
     head._project_geometry_first = False
+    head._factored_pair_adapter = False
+    if hasattr(head, "orb_message_layer"):
+        head.orb_message_layer._factored_edge_mlp = False
+    for layer in getattr(head, "extra_orb_layers", ()):
+        layer._factored_edge_mlp = False
     if hasattr(head, "orb_feature_adapter"):
         head.orb_feature_adapter._edge_checkpoint_limit = 0
     model._dense_message_kernels = False
@@ -229,6 +234,11 @@ def configure_execution(
                 if scaled_gradients and compact_activations:
                     stack.enter_context(scaled_mlp_layers(model, fused_reductions=fused_reductions,
                                                            fused_activations=fused_mlp_activations))
+                    head._factored_pair_adapter = True
+                    if hasattr(head, "orb_message_layer"):
+                        head.orb_message_layer._factored_edge_mlp = True
+                    for layer in getattr(head, "extra_orb_layers", ()):
+                        layer._factored_edge_mlp = True
                 stack.enter_context(
                     fused_linear_silu_layers(
                         model, scaled=scaled_gradients, compact=compact_activations

@@ -460,16 +460,60 @@ class HessianHead(nn.Module):
             else:
                 first_radial = second_radial = self.radial_embedding(dist_p)
             if getattr(self, "_join_radial_pairs", False):
-                if getattr(self, "_fused_trainable_pairs", False) and features.dense_ordered and not pruned and len(i_p):
+                if (
+                    getattr(self, "_factored_pair_adapter", False)
+                    and not self.shared_geometry
+                    and pair_state is None
+                    and joined_state is None
+                    and len(i_p) >= 8192
+                    and features.nodes.is_cuda
+                    and isinstance(self.pair_adapter, nn.Sequential)
+                    and len(self.pair_adapter) == 5
+                ):
+                    from hip_orb.factored_mlp import factored_scaled_mlp
+
+                    def gather_edge(ids):
+                        present = ids >= 0
+                        if hasattr(self, "_edge_gather"):
+                            edge = self._edge_gather(features.edges, ids)
+                        else:
+                            padded = torch.cat((features.edges, features.nodes.new_zeros((1, features.nodes.shape[-1]))))
+                            edge = padded[torch.where(present, ids, len(features.edges))]
+                        return edge, present[:, None].to(edge.dtype)
+
+                    edge_f, pres_f = gather_edge(fwd_p)
+                    edge_r, pres_r = gather_edge(rev_p)
+                    x_pair = torch.cat((
+                        torch.cat((edge_f, unit, first_radial, pres_f), dim=-1),
+                        torch.cat((edge_r, -unit, second_radial, pres_r), dim=-1),
+                    ))
+                    node_q = torch.cat((features.nodes, charges[:, None]), dim=-1)
+                    l1, l2, l3 = self.pair_adapter[0], self.pair_adapter[2], self.pair_adapter[4]
+                    d = features.nodes.shape[-1]
+                    r = first_radial.shape[-1]
+                    w_a = torch.cat((l1.weight[:, :d], l1.weight[:, 3 * d + 3 + r : 3 * d + 4 + r]), dim=1)
+                    w_b = torch.cat((l1.weight[:, d : 2 * d], l1.weight[:, 3 * d + 4 + r : 3 * d + 5 + r]), dim=1)
+                    w_pair = torch.cat((l1.weight[:, 2 * d : 3 * d + 3 + r], l1.weight[:, 3 * d + 5 + r :]), dim=1)
+                    idx_a = torch.cat((i_p, j_p))
+                    idx_b = torch.cat((j_p, i_p))
+                    adapted = factored_scaled_mlp(
+                        x_pair, node_q, node_q, idx_a, idx_b,
+                        w_pair, w_a, w_b, l1.bias, l2.weight, l2.bias, l3.weight, l3.bias,
+                    )
+                    directed = self._refine_pair(adapted, joined_state)
+                    first, second = directed.split(len(i_p))
+                elif getattr(self, "_fused_trainable_pairs", False) and features.dense_ordered and not pruned and len(i_p):
                     from hip_orb.dense_pair_inputs import dense_pair_inputs
                     joined = dense_pair_inputs(features.nodes, features.edges, charges, i_p, j_p,
                                                fwd_p, rev_p, unit.contiguous(), first_radial,
                                                second_radial, sizes)
+                    directed = self._refine_pair(self._adapt_pair(joined, joined_state), joined_state)
+                    first, second = directed.split(len(i_p)) if len(i_p) else (directed, directed)
                 else:
                     joined = torch.cat((inputs(i_p, j_p, fwd_p, unit, first_radial),
                                         inputs(j_p, i_p, rev_p, -unit, second_radial)))
-                directed = self._refine_pair(self._adapt_pair(joined, joined_state), joined_state)
-                first, second = directed.split(len(i_p)) if len(i_p) else (directed, directed)
+                    directed = self._refine_pair(self._adapt_pair(joined, joined_state), joined_state)
+                    first, second = directed.split(len(i_p)) if len(i_p) else (directed, directed)
             else:
                 first = self._refine_pair(self._adapt_pair(inputs(i_p, j_p, fwd_p, unit, first_radial), pair_state), pair_state)
                 second = self._refine_pair(self._adapt_pair(inputs(j_p, i_p, rev_p, -unit, second_radial), pair_state), pair_state)
@@ -900,16 +944,25 @@ class HIPOrb(nn.Module):
         if hasattr(self.head, "backbone_mixture"):
             nodes, edges = self.head.backbone_mixture(captured)
         geometry = None
+        shared_vectors = shared_distances = shared_angular = None
         if dense_graph is not None:
             from hip_orb.block_layout import require
             vectors = dense_graph.edge_features["vectors"].detach()
-            vec_norms = precomputed_d_msg.detach() if precomputed_d_msg is not None else vectors.norm(dim=-1)
+            vec_norms = precomputed_d_msg.detach().squeeze(-1) if precomputed_d_msg is not None else vectors.norm(dim=-1)
             require((vec_norms > 0).all(), "Dense Orb edges require distinct positions")
             if self.head.shared_geometry:
                 geometry = self.head.shared_geometry_encoder(vectors)
                 geometric = self.head.orb_distance_encoder(geometry)
             else:
-                geometric = self.head.orb_distance_encoder(vectors)
+                shared_vectors = vectors
+                shared_distances = vec_norms
+                if hasattr(self.head.orb_distance_encoder, "angular"):
+                    shared_angular = self.head.orb_distance_encoder.angular(vectors)
+                    geometric = self.head.orb_distance_encoder(
+                        vectors, distances=shared_distances, angular=shared_angular
+                    )
+                else:
+                    geometric = self.head.orb_distance_encoder(vectors)
             edges = (self.head.orb_backbone_edge_residual(
                 geometric, edges, graph.senders, graph.receivers, senders, receivers, len(nodes),
                 dense_sizes=tuple(shape.tolist()) if (is_complete_dense and getattr(self, "_dense_indexing", False)) else None,
@@ -921,7 +974,8 @@ class HIPOrb(nn.Module):
             if hasattr(self.head, "orb_feature_adapter"):
                 nodes, edges = self.head.orb_feature_adapter(
                     nodes, edges, graph.node_features["atomic_numbers"], charges,
-                    graph.node_features["positions"].detach(), senders, receivers)
+                    graph.node_features["positions"].detach(), senders, receivers,
+                    vectors=shared_vectors, distances=shared_distances, angular=shared_angular)
             if is_complete_dense and getattr(self, "_dense_message_kernels", False) and dense_graph is not None:
                 from hip_orb.dense_interaction import dense_interaction
                 nodes, edges = dense_interaction(

@@ -52,11 +52,11 @@ class DenseOrbEdgeEncoder(nn.Module):
         self.projection = mlp_and_layer_norm(radial_bases * 16 + 1, latent_dim, 1024,
                                              2, activation="silu", mlp_norm="rms_norm")
 
-    def forward(self, vectors):
-        distance = vectors.norm(dim=-1)
+    def forward(self, vectors, *, distances=None, angular=None):
+        distance = vectors.norm(dim=-1) if distances is None else distances
         radial = self.radial(distance)
-        angular = self.angular(vectors)
-        combined = (radial[:, :, None] * angular[:, None, :]).flatten(1)
+        ang = self.angular(vectors) if angular is None else angular
+        combined = (radial[:, :, None] * ang[:, None, :]).flatten(1)
         return self.projection(torch.cat((combined, torch.log1p(distance[:, None])), dim=-1))
 
 
@@ -117,16 +117,22 @@ class OrbFeatureAdapters(nn.Module):
         nn.init.normal_(layer.weight, std=1e-3 / layer.in_features**0.5)
         nn.init.zeros_(layer.bias)
 
-    def edge_residual(self, edges, numbers, positions, senders, receivers):
-        vectors = positions[receivers] - positions[senders]
-        distances = vectors.norm(dim=-1)
-        geometry = (self.radial(distances)[:, :, None] * self.angular(vectors)[:, None, :]).flatten(1)
+    def edge_residual(self, edges, numbers, positions, senders, receivers,
+                      vectors=None, distances=None, angular=None):
+        if vectors is None:
+            vectors = positions[receivers] - positions[senders]
+        if distances is None:
+            distances = vectors.norm(dim=-1)
+        if angular is None:
+            angular = self.angular(vectors)
+        geometry = (self.radial(distances)[:, :, None] * angular[:, None, :]).flatten(1)
         atoms = self.edge_atom_embedding(numbers.long())
         inputs = torch.cat((self.edge_norm(edges), atoms[senders], atoms[receivers],
                             geometry, torch.log1p(distances[:, None])), dim=-1)
         return self.edge_update(inputs)
 
-    def forward(self, nodes, edges, numbers, charges, positions, senders, receivers):
+    def forward(self, nodes, edges, numbers, charges, positions, senders, receivers,
+                *, vectors=None, distances=None, angular=None):
         if hasattr(self, "atom_embedding"):
             inputs = torch.cat((self.node_norm(nodes), self.atom_embedding(numbers.long()),
                                 charges[:, None]), dim=-1)
@@ -136,9 +142,10 @@ class OrbFeatureAdapters(nn.Module):
                     and len(edges) > getattr(self, "_edge_checkpoint_limit", 0)):
                 from torch.utils.checkpoint import checkpoint
                 residual = checkpoint(self.edge_residual, edges, numbers, positions, senders,
-                                      receivers, use_reentrant=False)
+                                      receivers, vectors, distances, angular, use_reentrant=False)
             else:
-                residual = self.edge_residual(edges, numbers, positions, senders, receivers)
+                residual = self.edge_residual(edges, numbers, positions, senders, receivers,
+                                              vectors=vectors, distances=distances, angular=angular)
             edges = edges + residual
         return nodes, edges
 

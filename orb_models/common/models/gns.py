@@ -240,10 +240,39 @@ class AttentionInteractionNetwork(nn.Module):
             receive_attn = receive_attn * cutoff
             send_attn = send_attn * cutoff
 
-        sent_attributes = nodes[senders]
-        received_attributes = nodes[receivers]
-        edge_features = torch.cat([edges, sent_attributes, received_attributes], dim=1)
-        updated_edges = self._edge_mlp(edge_features)
+        if getattr(self, "_factored_edge_mlp", False):
+            from hip_orb.factored_mlp import factored_scaled_mlp
+
+            mlp_seq = self._edge_mlp.mlp
+            layers = list(mlp_seq.children())
+            if len(layers) == 6 and isinstance(layers[-1], nn.Identity):
+                layers = layers[:-1]
+            l1, l2, l3 = layers[0], layers[2], layers[4]
+            de, dn = edges.shape[-1], nodes.shape[-1]
+            w_e = l1.weight[:, :de]
+            w_s = l1.weight[:, de : de + dn]
+            w_r = l1.weight[:, de + dn :]
+            updated_edges = factored_scaled_mlp(
+                edges,
+                nodes,
+                nodes,
+                senders,
+                receivers,
+                w_e,
+                w_s,
+                w_r,
+                l1.bias,
+                l2.weight,
+                l2.bias,
+                l3.weight,
+                l3.bias,
+            )
+            updated_edges = self._edge_mlp.layer_norm(updated_edges)
+        else:
+            sent_attributes = nodes[senders]
+            received_attributes = nodes[receivers]
+            edge_features = torch.cat([edges, sent_attributes, received_attributes], dim=1)
+            updated_edges = self._edge_mlp(edge_features)
 
         sent_attributes = segment_ops.segment_sum(
             updated_edges * send_attn, senders, nodes.shape[0]

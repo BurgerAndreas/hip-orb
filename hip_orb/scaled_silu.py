@@ -10,9 +10,9 @@ from torch.nn import functional as F
 def _scale_cast(G, S, Q, SIZE, BLOCK: tl.constexpr):
     ids = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     maximum = tl.maximum(tl.load(S), 1.0e-30)
-    scale = tl.exp2(tl.ceil(tl.log2(maximum / 1024.0)))
+    inv_scale = 1.0 / tl.exp2(tl.ceil(tl.log2(maximum / 1024.0)))
     g = tl.load(G + ids, ids < SIZE, 0)
-    tl.store(Q + ids, g / scale, ids < SIZE)
+    tl.store(Q + ids, g * inv_scale, ids < SIZE)
 
 
 @triton.jit
@@ -21,6 +21,30 @@ def _restore(P, S, Y, SIZE, BLOCK: tl.constexpr):
     scale = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.load(S), 1.0e-30) / 1024.0)))
     value = tl.load(P + ids, ids < SIZE, 0)
     tl.store(Y + ids, value * scale, ids < SIZE)
+
+
+@triton.jit
+def _restore_fused(
+    P,
+    S1,
+    S2,
+    BIAS,
+    Y,
+    SIZE,
+    N: tl.constexpr,
+    HAS_S2: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    ids = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = ids < SIZE
+    scale = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.load(S1), 1.0e-30) / 1024.0)))
+    if HAS_S2:
+        scale *= tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.load(S2), 1.0e-30) / 1024.0)))
+    value = tl.load(P + ids, mask, 0) * scale
+    if HAS_BIAS:
+        value += tl.load(BIAS + ids % N, mask, 0)
+    tl.store(Y + ids, value, mask)
 
 
 @triton.jit

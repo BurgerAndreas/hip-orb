@@ -9,7 +9,7 @@ import triton.language as tl
 from torch.nn import functional as F
 
 from hip_orb.compact_silu import _save
-from hip_orb.scaled_silu import _restore, _scale_cast
+from hip_orb.scaled_silu import _restore, _restore_fused, _scale_cast
 
 
 @triton.jit
@@ -64,13 +64,22 @@ def _quantize(g, pre=None, previous=None, need_bias=False, *, fused_parts=False)
     return q, maximum, bias
 
 
-def _product(a, b, maximum, activation_maximum=None):
+def _product(a, b, maximum, activation_maximum=None, bias=None):
     out = torch.mm(a, b, out_dtype=torch.float32)
     if out.numel():
-        _restore[(triton.cdiv(out.numel(), 1024),)](out, maximum, out, out.numel(), 1024)
-    if out.numel() and activation_maximum is not None:
-        _restore[(triton.cdiv(out.numel(), 1024),)](
-            out, activation_maximum, out, out.numel(), 1024
+        has_s2 = activation_maximum is not None
+        has_bias = bias is not None
+        _restore_fused[(triton.cdiv(out.numel(), 1024),)](
+            out,
+            maximum,
+            activation_maximum if has_s2 else maximum,
+            bias if has_bias else out,
+            out,
+            out.numel(),
+            out.shape[1],
+            has_s2,
+            has_bias,
+            1024,
         )
     return out
 
@@ -109,40 +118,42 @@ def _row_squares(Q, SQ, M, N: tl.constexpr, RM: tl.constexpr, CN: tl.constexpr):
 
 @triton.jit
 def _activation_bounded(PRE, MAXIMUM, BIAS, SAVED, Q, BOUND, SQ, M, N: tl.constexpr,
-                        HAS_BIAS: tl.constexpr, RM: tl.constexpr, CN: tl.constexpr):
+                        HAS_BIAS: tl.constexpr, NEED_SQ: tl.constexpr, RM: tl.constexpr, CN: tl.constexpr):
     row = tl.program_id(0) * RM + tl.arange(0, RM)
     col = tl.program_id(1) * CN + tl.arange(0, CN)
     ids = row[:, None] * N + col[None, :]
     mask = (row[:, None] < M) & (col[None, :] < N)
     scale = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.load(MAXIMUM), 1e-30) / 1024.0)))
-    out = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.load(BOUND), 1e-30) / 1024.0)))
+    inv_out = 1.0 / tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.load(BOUND), 1e-30) / 1024.0)))
     z = tl.load(PRE + ids, mask, 0) * scale
     if HAS_BIAS:
         z += tl.load(BIAS + col, col < N, 0)[None, :]
-    q = tl.where(mask, z * tl.sigmoid(z) / out, 0.0).to(tl.float16)
+    q = tl.where(mask, z * tl.sigmoid(z) * inv_out, 0.0).to(tl.float16)
     tl.store(SAVED + ids, tl.minimum(tl.maximum(z, -80.0), 80.0), mask)
     tl.store(Q + ids, q, mask)
-    qf = q.to(tl.float32)
-    tl.store(SQ + row * tl.cdiv(N, CN) + tl.program_id(1), tl.sum(qf * qf, 1), row < M)
+    if NEED_SQ:
+        qf = q.to(tl.float32)
+        tl.store(SQ + row * tl.cdiv(N, CN) + tl.program_id(1), tl.sum(qf * qf, 1), row < M)
 
 
 @triton.jit
 def _gradient_bounded(PRE, G, MAXIMUM, Q, BOUND, PART, SQ, M, N: tl.constexpr,
-                      WRITE_BIAS: tl.constexpr, RM: tl.constexpr, CN: tl.constexpr):
+                      WRITE_BIAS: tl.constexpr, NEED_SQ: tl.constexpr, RM: tl.constexpr, CN: tl.constexpr):
     row = tl.program_id(0) * RM + tl.arange(0, RM)
     col = tl.program_id(1) * CN + tl.arange(0, CN)
     ids = row[:, None] * N + col[None, :]
     mask = (row[:, None] < M) & (col[None, :] < N)
     scale = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.load(MAXIMUM), 1.0e-30) / 1024.0)))
-    out = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.load(BOUND), 1.0e-30) / 1024.0)))
+    inv_out = 1.0 / tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.load(BOUND), 1.0e-30) / 1024.0)))
     z = tl.load(PRE + ids, mask, 0).to(tl.float32)
     g = tl.load(G + ids, mask, 0) * scale
     sig = tl.sigmoid(z)
     v = g * sig * (1.0 + z * (1.0 - sig))
-    q = (v / out).to(tl.float16)
+    q = (v * inv_out).to(tl.float16)
     tl.store(Q + ids, q, mask)
-    qf = q.to(tl.float32)
-    tl.store(SQ + row * tl.cdiv(N, CN) + tl.program_id(1), tl.sum(qf * qf, 1), row < M)
+    if NEED_SQ:
+        qf = q.to(tl.float32)
+        tl.store(SQ + row * tl.cdiv(N, CN) + tl.program_id(1), tl.sum(qf * qf, 1), row < M)
     if WRITE_BIAS:
         tl.store(PART + tl.program_id(0) * N + col, tl.sum(v, 0), col < N)
 
@@ -162,8 +173,8 @@ def _row_radius(q):
     return _radius(squares)
 
 
-def _activation_one_pass(a, w, b, maximum, radius):
-    """FP16 SiLU(a @ w.T + b) for the next product, its bound and its largest row norm, in one pass."""
+def _activation_one_pass(a, w, b, maximum, radius, *, need_radius=True):
+    """FP16 SiLU(a @ w.T + b) for the next product, its bound and optional largest row norm, in one pass."""
     pre = torch.mm(a, w.T, out_dtype=torch.float32)
     m, n = pre.shape
     bound = _scale_of(maximum) * radius * w.float().norm(dim=1).amax()
@@ -172,22 +183,22 @@ def _activation_one_pass(a, w, b, maximum, radius):
     bound = (bound * 1.001).float()
     saved = torch.empty_like(pre, dtype=torch.float16)
     q = torch.empty_like(saved)
-    squares = pre.new_empty((m, triton.cdiv(n, 128)))
+    squares = pre.new_empty((m, triton.cdiv(n, 128))) if need_radius else pre
     _activation_bounded[(triton.cdiv(m, 32), triton.cdiv(n, 128))](
-        pre, maximum, b, saved, q, bound, squares, m, n, b is not None, 32, 128)
-    return q, saved, bound, _radius(squares)
+        pre, maximum, b, saved, q, bound, squares, m, n, b is not None, need_radius, 32, 128)
+    return q, saved, bound, (_radius(squares) if need_radius else None)
 
 
-def _quantize_one_pass(g, pre, previous, radius, weight, need_bias):
-    """FP16 SiLU derivative times g (= q_next @ weight, unscaled), its bound, bias gradient and row norm."""
+def _quantize_one_pass(g, pre, previous, radius, weight, need_bias, *, need_radius=True):
+    """FP16 SiLU derivative times g (= q_next @ weight, unscaled), its bound, bias gradient and optional row norm."""
     m, n = g.shape
     bound = (1.1011 * _scale_of(previous) * radius * weight.float().norm(dim=0).amax()).float()
     q = torch.empty_like(g, dtype=torch.float16)
-    partial = g.new_empty((triton.cdiv(m, 32), n)) if need_bias else None
-    squares = g.new_empty((m, triton.cdiv(n, 128)))
+    partial = g.new_empty((triton.cdiv(m, 32), n)) if need_bias else g
+    squares = g.new_empty((m, triton.cdiv(n, 128))) if need_radius else g
     _gradient_bounded[(triton.cdiv(m, 32), triton.cdiv(n, 128))](
-        pre, g, previous, q, bound, partial, squares, m, n, need_bias, 32, 128)
-    return q, bound, (partial.sum(0) if need_bias else None), _radius(squares)
+        pre, g, previous, q, bound, partial, squares, m, n, need_bias, need_radius, 32, 128)
+    return q, bound, (partial.sum(0) if need_bias else None), (_radius(squares) if need_radius else None)
 
 
 def _activation(a, w, b, maximum, *, fused=True):
@@ -234,14 +245,12 @@ class _MLP(torch.autograd.Function):
         wh3 = w3.half()
         ctx.bounded = bool(BOUNDED and fused_activations)
         if ctx.bounded:
-            h1, p1, s1, r1 = _activation_one_pass(a, wh1, b1, sa, _row_radius(a))
-            h2, p2, s2, _ = _activation_one_pass(h1, wh2, b2, s1, r1)
+            h1, p1, s1, r1 = _activation_one_pass(a, wh1, b1, sa, _row_radius(a), need_radius=True)
+            h2, p2, s2, _ = _activation_one_pass(h1, wh2, b2, s1, r1, need_radius=False)
         else:
             h1, p1, s1 = _activation(a, wh1, b1, sa, fused=fused_activations)
             h2, p2, s2 = _activation(h1, wh2, b2, s1, fused=fused_activations)
-        y = _product(h2, wh3.T, s2)
-        if b3 is not None:
-            y.add_(b3)
+        y = _product(h2, wh3.T, s2, bias=b3)
         ctx.save_for_backward(x, w1, b1, w2, b2, w3, b3, a, wh1, wh2, wh3, h1, p1, h2, p2, sa, s1, s2)
         return y.reshape(*x.shape[:-1], len(w3))
 
@@ -277,7 +286,7 @@ class _MLP(torch.autograd.Function):
         raw1 = torch.mm(q2, wh2, out_dtype=torch.float32)
         del q2
         if ctx.bounded:
-            q1, s1, db1, _ = _quantize_one_pass(raw1, p1, s2, r2, wh2, needs[2])
+            q1, s1, db1, _ = _quantize_one_pass(raw1, p1, s2, r2, wh2, needs[2], need_radius=False)
         else:
             q1, s1, db1 = _quantize(raw1, p1, s2, needs[2])
         del raw1
