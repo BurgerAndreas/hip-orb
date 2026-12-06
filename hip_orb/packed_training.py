@@ -246,7 +246,8 @@ def atomic_mass_table(device):
 
 def packed_update(model, optimizer, batch, device="cuda", seed=7, loss_type="block_rmse", *, scaler=None,
                   loss_scale=1.0, energy_loss_weight=0.0, forces_loss_weight=0.0,
-                  hessian_loss_weight=1.0, rotational_grad_weight=0.0, return_terms=False):
+                  hessian_loss_weight=1.0, rotational_grad_weight=0.0, base_loss_mode="huber",
+                  return_terms=False):
     with torch.profiler.record_function("packed_prepare"):
         batch = prepare_packed(batch, seed)
     with torch.profiler.record_function("packed_graph_and_indices"):
@@ -293,14 +294,40 @@ def packed_update(model, optimizer, batch, device="cuda", seed=7, loss_type="blo
                 target_energy = batch["energy"].to(device=device, dtype=torch.float64, non_blocking=True).reshape(-1)
                 reference = energy_head.reference(graph.atomic_numbers, graph.n_node).reshape(-1).double()
                 interaction_target = (target_energy - reference).to(interaction_pred.dtype)
-                energy_err_per_atom = (interaction_pred - interaction_target) / graph.n_node.to(interaction_pred.dtype)
-                e_loss = F.huber_loss(energy_err_per_atom, torch.zeros_like(energy_err_per_atom), delta=0.01)
+                if base_loss_mode == "orbmol_native":
+                    from orb_models.common.models.graph_regressor import mean_error
+                    norm_target = energy_head._normalize(interaction_target, graph, online=False)
+                    norm_pred = energy_head._normalize(interaction_pred, graph, online=False)
+                    e_loss = mean_error(norm_pred, norm_target, energy_head.loss_type)
+                else:
+                    energy_err_per_atom = (interaction_pred - interaction_target) / graph.n_node.to(interaction_pred.dtype)
+                    e_loss = F.huber_loss(energy_err_per_atom, torch.zeros_like(energy_err_per_atom), delta=0.01)
                 loss = loss + energy_loss_weight * e_loss
                 terms["e_loss"] = float(e_loss.detach())
             if forces_loss_weight > 0:
                 pred_forces = base_out[model.base.grad_forces_name]
                 target_forces = batch["forces"].to(device=device, dtype=pred_forces.dtype, non_blocking=True) @ r.T
-                f_loss = F.huber_loss(pred_forces, target_forces, delta=0.01)
+                if base_loss_mode == "orbmol_native":
+                    from orb_models.forcefield.models.loss import forces_loss_function
+                    norm = model.base.grad_forces_normalizer
+                    was_online = norm.online
+                    norm.online = False
+                    try:
+                        f_loss = forces_loss_function(
+                            raw_pred=pred_forces,
+                            raw_target=target_forces,
+                            raw_gold_target=target_forces,
+                            name=model.base.forces_name,
+                            normalizer=norm,
+                            n_node=graph.n_node,
+                            fix_atoms=graph.fix_atoms,
+                            loss_type=model.base.forces_loss_type,
+                            training=False,
+                        ).loss
+                    finally:
+                        norm.online = was_online
+                else:
+                    f_loss = F.huber_loss(pred_forces, target_forces, delta=0.01)
                 loss = loss + forces_loss_weight * f_loss
                 terms["f_loss"] = float(f_loss.detach())
             if rotational_grad_weight > 0 and model.base.grad_rotation_name in base_out:

@@ -267,6 +267,8 @@ def main():
                         help="Weight on Hessian loss when --train-base is enabled")
     parser.add_argument("--rotational-grad-weight", type=float, default=0.0,
                         help="Weight on equigrad rotational gradient RMS when --train-base is enabled")
+    parser.add_argument("--base-loss-mode", choices=("huber", "orbmol_native"), default="huber",
+                        help="E/F loss formulation when --train-base is enabled (raw huber_0.01 vs OrbMol-v2 native normalized huber_0.01 + condhuber_0.01)")
     if initial.config:
         config = json.loads(initial.config.read_text())
         allowed = {action.dest for action in parser._actions if not action.required}
@@ -329,7 +331,7 @@ def main():
     train_base_config = (
         {"enabled": True, "base_lr": base_lr, "energy_loss_weight": args.energy_loss_weight,
          "forces_loss_weight": args.forces_loss_weight, "hessian_loss_weight": args.hessian_loss_weight,
-         "rotational_grad_weight": args.rotational_grad_weight}
+         "rotational_grad_weight": args.rotational_grad_weight, "base_loss_mode": args.base_loss_mode}
         if args.train_base else None
     )
     augmentation_config = {"rotation": ("haar_so3_qr_v2" if args.rotation_sampling == "uniform"
@@ -642,6 +644,7 @@ def main():
                                 forces_loss_weight=args.forces_loss_weight,
                                 hessian_loss_weight=args.hessian_loss_weight,
                                 rotational_grad_weight=args.rotational_grad_weight,
+                                base_loss_mode=args.base_loss_mode,
                                 return_terms=True)
                         else:
                             loss, size = packed_update(model, optimizer, batch, args.device,
