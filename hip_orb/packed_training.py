@@ -160,7 +160,7 @@ def packed_graph(batch, adapter, device):
         },
         edge_features={
             "vectors": positions[edges[1].long()] - positions[edges[0].long()],
-            "unit_shifts": unit_shifts,
+            "unit_shifts": unit_shifts.to(dtype=positions.dtype),
         },
         system_features={
             "cell": cells,
