@@ -1,6 +1,7 @@
 """Frozen backbone, independent Hessian graph, and trainable block readouts."""
 
 from collections import OrderedDict
+from contextlib import nullcontext
 from copy import copy
 from dataclasses import dataclass
 
@@ -708,6 +709,7 @@ class HIPOrb(nn.Module):
                  pair_state_conditioning="none", nonlinear_pair_readout=False,
                  readout_envelope=False, structural_asr=False):
         super().__init__()
+        self._train_base = False
         self.base = base.requires_grad_(False).eval()
         self.adapter = adapter
         self.head = HessianHead(backbone_latent_dim(base.model), hidden, cutoff,
@@ -780,12 +782,21 @@ class HIPOrb(nn.Module):
                 self.head.config["orb_feature_adapters"] = orb_feature_adapters
             self.head.to(next(base.parameters()))
 
-    def train(self, mode=True):
-        super().train(mode)
-        self.base.eval()
+    def set_train_base(self, enabled=True):
+        """Enable or disable end-to-end gradient flow through the Orb base model."""
+        self._train_base = bool(enabled)
+        self.base.requires_grad_(self._train_base)
+        if not self._train_base:
+            self.base.eval()
         return self
 
-    def features(self, graph, *, sizes=None, pairs=None):
+    def train(self, mode=True):
+        super().train(mode)
+        if not getattr(self, "_train_base", False):
+            self.base.eval()
+        return self
+
+    def features(self, graph, *, sizes=None, pairs=None, base_out=None):
         if not getattr(graph, "_hip_known_molecular", False) and bool(graph.system_features["pbc"].any()):
             raise NotImplementedError("HIP analytical Coulomb currently supports molecules only")
         senders, receivers = graph.senders, graph.receivers
@@ -839,16 +850,21 @@ class HIPOrb(nn.Module):
             count = self.head.config["backbone_layer_mix"]
             hooks = [layer.register_forward_hook(lambda module, args, result: captured.append(result))
                      for layer in self.base.model.gnn_stacks[-count:]]
+        train_base = getattr(self, "_train_base", False)
+        base_grad = nullcontext() if train_base else torch.no_grad()
         try:
-            with torch.no_grad():
-                if getattr(self.base.model, "_supports_skip_decode", False):
-                    out = self.base.model(graph, decode=False)
-                else:
-                    out = self.base.model(graph)
+            if base_out is not None:
+                out = base_out
+            else:
+                with base_grad:
+                    if not train_base and getattr(self.base.model, "_supports_skip_decode", False):
+                        out = self.base.model(graph, decode=False)
+                    else:
+                        out = self.base.model(graph)
         finally:
             for hook in hooks:
                 hook.remove()
-        with torch.no_grad():
+        with base_grad:
             charges = self.base.heads["latent_charges"](out["node_features"], graph).reshape(-1)
             cond_nodes, cond_edges = None, None
             if hasattr(self.head, "orb_message_layer"):
@@ -876,8 +892,11 @@ class HIPOrb(nn.Module):
                     raise ValueError("Readout state mode requires Orb node state embeddings")
                 counts = graph.n_node.to(device=readout_nodes.device)
                 offsets = torch.cat((counts.new_zeros(1), counts.cumsum(0)[:-1]))
-                state_embedding = readout_nodes[offsets].detach()
-        nodes, edges = out["node_features"].detach(), out["edge_features"].detach()
+                state_embedding = readout_nodes[offsets] if train_base else readout_nodes[offsets].detach()
+        if train_base:
+            nodes, edges = out["node_features"], out["edge_features"]
+        else:
+            nodes, edges = out["node_features"].detach(), out["edge_features"].detach()
         if hasattr(self.head, "backbone_mixture"):
             nodes, edges = self.head.backbone_mixture(captured)
         geometry = None
@@ -925,7 +944,7 @@ class HIPOrb(nn.Module):
             senders,
             receivers,
             graph.node_features["positions"].detach(),
-            charges.detach(),
+            charges if train_base else charges.detach(),
             graph.n_node if sizes is None else sizes,
             coulomb.coulomb_constant if getattr(self, "_async_metadata", False) else float(coulomb.coulomb_constant),
             coulomb.direct_coulomb_erf_damping_sigma,

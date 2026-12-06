@@ -84,6 +84,16 @@ def validate(model, loader, device, report_samples=32, *, accelerated=True):
             sizes = torch.full((len(molecules),), len(molecules[0]), dtype=torch.long)
             predicted = model.head(model.features(graph, sizes=sizes))
             target = unpack_hessian(batch["hessian_upper"].to(device), len(molecules[0]))
+            e_err_mev, f_err_mev = None, None
+            if "energy" in batch and "forces" in batch:
+                with torch.enable_grad():
+                    ef_out = model.base.predict(graph, split=False)
+                e_pred = ef_out[model.base.energy_name].detach().reshape(-1)
+                e_targ = batch["energy"].to(device=device, dtype=torch.float64).reshape(-1)
+                e_err_mev = (torch.abs(e_pred - e_targ) / len(molecules[0]) * 1000.0).tolist()
+                f_pred = ef_out[model.base.grad_forces_name].detach().reshape(len(molecules), len(molecules[0]), 3)
+                f_targ = batch["forces"].to(device=device, dtype=f_pred.dtype)
+                f_err_mev = (torch.abs(f_pred - f_targ).mean(dim=(1, 2)) * 1000.0).tolist()
             rotated = prepare_batch(batch, seed=0)
             graph = refresh_message_vectors(canonical_message_graph(
                 model.adapter.from_ase_atoms_list(rotated["molecules"], device=device)))
@@ -110,6 +120,9 @@ def validate(model, loader, device, report_samples=32, *, accelerated=True):
             batch_sizes.append(len(molecules))
             for i, row in enumerate(rows):
                 row["rotation_rmse"] = rotation_errors[i]
+                if e_err_mev is not None:
+                    row["energy_mae_per_atom_mev"] = e_err_mev[i]
+                    row["forces_mae_mev_a"] = f_err_mev[i]
                 for key, value in row.items():
                     if not math.isfinite(value):
                         raise ValueError(f"Nonfinite validation metric: {key}")
@@ -242,6 +255,18 @@ def main():
                         help="Use legacy restricted rotations only for the ablation baseline")
     parser.add_argument("--reference-views", type=int, choices=(1, 2), default=None,
                         help="Reference views per update; defaults to two when consistency is enabled")
+    parser.add_argument("--train-base", action="store_true",
+                        help="Unfreeze Orb base model and train energy, conservative forces, and Hessian jointly")
+    parser.add_argument("--base-lr", type=float, default=None,
+                        help="Peak learning rate for the Orb base model when --train-base is enabled (defaults to 0.1 * lr)")
+    parser.add_argument("--energy-loss-weight", type=float, default=1.0,
+                        help="Weight on per-atom energy Huber loss when --train-base is enabled")
+    parser.add_argument("--forces-loss-weight", type=float, default=1.0,
+                        help="Weight on conservative forces Huber loss when --train-base is enabled")
+    parser.add_argument("--hessian-loss-weight", type=float, default=1.0,
+                        help="Weight on Hessian loss when --train-base is enabled")
+    parser.add_argument("--rotational-grad-weight", type=float, default=0.0,
+                        help="Weight on equigrad rotational gradient RMS when --train-base is enabled")
     if initial.config:
         config = json.loads(initial.config.read_text())
         allowed = {action.dest for action in parser._actions if not action.required}
@@ -296,6 +321,17 @@ def main():
         parser.error("Restricted radial backward requires mixed precision")
     if args.packed_loss_implementation == "pairs" and (args.batching != "balanced" or args.translation_projection):
         parser.error("Pair-block loss requires balanced batches without translation projection")
+    if args.train_base and args.batching != "balanced":
+        parser.error("--train-base requires balanced packed training")
+    base_lr = (args.lr * 0.1) if args.base_lr is None else args.base_lr
+    if args.train_base and (not math.isfinite(base_lr) or base_lr <= 0):
+        parser.error("Base learning rate must be positive and finite")
+    train_base_config = (
+        {"enabled": True, "base_lr": base_lr, "energy_loss_weight": args.energy_loss_weight,
+         "forces_loss_weight": args.forces_loss_weight, "hessian_loss_weight": args.hessian_loss_weight,
+         "rotational_grad_weight": args.rotational_grad_weight}
+        if args.train_base else None
+    )
     augmentation_config = {"rotation": ("haar_so3_qr_v2" if args.rotation_sampling == "uniform"
                                         else "legacy_qr_v1"),
                            "translation_scale_angstrom": args.translation_scale,
@@ -336,9 +372,9 @@ def main():
     if args.session_duration_seconds is not None and (
             not math.isfinite(args.session_duration_seconds) or args.session_duration_seconds <= 0):
         parser.error("Session duration must be positive and finite")
-    training = OrbMolDataset(args.train_index, training_only=True, cache_mode=args.loader_cache_mode,
+    training = OrbMolDataset(args.train_index, training_only=not args.train_base, cache_mode=args.loader_cache_mode,
                              cache_bytes=args.loader_cache_mib << 20, max_open=args.loader_open_files)
-    validation = OrbMolDataset(args.validation_index, training_only=True, cache_mode=args.validation_cache_mode)
+    validation = OrbMolDataset(args.validation_index, training_only=not args.train_base, cache_mode=args.validation_cache_mode)
     if set(training.paths) & set(validation.paths) or set(training.sources) & set(validation.sources):
         parser.error("Training and validation must use separate sources and shard files")
     for dataset in (training, validation):
@@ -400,6 +436,8 @@ def main():
                               readout_envelope=args.readout_envelope,
                               structural_asr=args.structural_asr,
                               orb_message_graph=args.orb_message_graph, **weights)
+    if args.train_base:
+        model.set_train_base(True)
     execution_config = configure_execution(model, args.execution_mode)
     model.head._radial_only_backward = args.radial_only_backward
     model.head._fused_pair_inputs = args.head_input_fusion in ("pairs", "both")
@@ -418,8 +456,17 @@ def main():
                                     "cache_mib": args.loader_cache_mib, "open_files": args.loader_open_files,
                                     "cache_mode": args.loader_cache_mode,
                                     "validation_cache_mode": args.validation_cache_mode})
-    optimizer = torch.optim.AdamW(model.head.parameters(), lr=args.lr, weight_decay=0,
-                                  fused=args.fused_optimizer)
+    if args.train_base:
+        param_groups = [
+            {"params": list(model.head.parameters()), "lr": args.lr, "lr_scale": 1.0},
+            {"params": [p for p in model.base.parameters() if p.requires_grad], "lr": base_lr,
+             "lr_scale": base_lr / args.lr},
+        ]
+        optimizer = torch.optim.AdamW(param_groups, lr=args.lr, weight_decay=0,
+                                      fused=args.fused_optimizer)
+    else:
+        optimizer = torch.optim.AdamW(model.head.parameters(), lr=args.lr, weight_decay=0,
+                                      fused=args.fused_optimizer)
     scaler = None
     precision_context = nullcontext()
     if args.precision_policy != "float32":
@@ -466,6 +513,10 @@ def main():
             scaler.load_state_dict(saved["grad_scaler"])
         skipped_updates = saved.get("skipped_updates", 0)
         model.head.load_state_dict(saved["head"])
+        if args.train_base:
+            if "base" not in saved:
+                raise ValueError("Checkpoint missing base weights for --train-base resume")
+            model.base.load_state_dict(saved["base"])
         if "optimizer" in saved:
             # Set the backend before loading, so AdamW places step counters correctly.
             for group in saved["optimizer"]["param_groups"]:
@@ -487,6 +538,10 @@ def main():
         if saved["head_config"] != model.head.config or saved["orb_commit"] != ORB_COMMIT:
             raise ValueError("Init-weights architecture or Orb base differs")
         model.head.load_state_dict(saved["head"])
+        if args.train_base:
+            if "base" not in saved:
+                raise ValueError("Checkpoint missing base weights for --train-base resume")
+            model.base.load_state_dict(saved["base"])
         print(json.dumps({"event": "init_weights", "source": str(args.init_weights),
                           "source_step": int(saved.get("global_step", 0))}), flush=True)
     regularization_config = enforce_zero_regularization(model, optimizer)
@@ -535,6 +590,10 @@ def main():
                       "train_loss": history, loss_key: history,
                       "validation_history": validation_history,
                       "training_batch_sizes": training_batch_sizes}
+        if args.train_base:
+            checkpoint["base"] = model.base.state_dict()
+            checkpoint["train_base"] = True
+            checkpoint["train_base_config"] = train_base_config
         temporary = args.output / "head.tmp.pt"
         torch.save(checkpoint, temporary)
         temporary.replace(args.output / "head.pt")
@@ -569,14 +628,25 @@ def main():
                 update_lr = learning_rate(global_step + 1, args.lr, args.lr_schedule,
                                           args.max_steps, args.warmup_fraction)
                 for group in optimizer.param_groups:
-                    group["lr"] = update_lr
+                    group["lr"] = update_lr * group.get("lr_scale", 1.0)
                 update_started = time.perf_counter()
                 scale_before = None if scaler is None else scaler.get_scale()
+                loss_terms = None
                 if args.batching == "balanced":
                     try:
-                        loss, size = packed_update(model, optimizer, batch, args.device,
-                                                   args.seed + epoch, loss_type=args.loss_type, scaler=scaler,
-                                                   loss_scale=args.loss_scale)
+                        if args.train_base:
+                            loss, size, loss_terms = packed_update(
+                                model, optimizer, batch, args.device, args.seed + epoch,
+                                loss_type=args.loss_type, scaler=scaler, loss_scale=args.loss_scale,
+                                energy_loss_weight=args.energy_loss_weight,
+                                forces_loss_weight=args.forces_loss_weight,
+                                hessian_loss_weight=args.hessian_loss_weight,
+                                rotational_grad_weight=args.rotational_grad_weight,
+                                return_terms=True)
+                        else:
+                            loss, size = packed_update(model, optimizer, batch, args.device,
+                                                       args.seed + epoch, loss_type=args.loss_type, scaler=scaler,
+                                                       loss_scale=args.loss_scale)
                     except FloatingPointError:
                         save_checkpoint()
                         torch.save({"batch": batch, "seed": args.seed + epoch,
@@ -609,12 +679,18 @@ def main():
                 if global_step == 1 or global_step % 1000 == 0:
                     # Include CUDA completion waits and loop work outside packed_update.
                     measured_s = max(time.perf_counter() - window_started, 1e-12)
-                    print(json.dumps({"global_step": global_step, "elapsed_s": now,
-                                      loss_key: loss, "batch_size": size, "lr": update_lr,
-                                      "loader_wait_percent": 100 * timing["loader_s"] / measured_s,
-                                      "geometries_per_second": timing["samples"] / measured_s,
-                                      "updates_per_second": timing["updates"] / measured_s,
-                                      "window_mean_batch_size": timing["samples"] / timing["updates"]}), flush=True)
+                    log_row = {"global_step": global_step, "elapsed_s": now,
+                               loss_key: loss, "batch_size": size, "lr": update_lr,
+                               "loader_wait_percent": 100 * timing["loader_s"] / measured_s,
+                               "geometries_per_second": timing["samples"] / measured_s,
+                               "updates_per_second": timing["updates"] / measured_s,
+                               "window_mean_batch_size": timing["samples"] / timing["updates"]}
+                    if loss_terms is not None:
+                        log_row.update(loss_terms)
+                        log_row["base_lr"] = update_lr * (base_lr / args.lr)
+                    if args.device.startswith("cuda"):
+                        log_row["peak_gb"] = round(torch.cuda.max_memory_allocated() / 1e9, 2)
+                    print(json.dumps(log_row), flush=True)
                     timing.update(loader_s=0.0, update_s=0.0, samples=0, updates=0)
                     window_started = time.perf_counter()
                 if not total_limit_reached() and (not limit_reached() or args.session_steps is not None) and (
@@ -648,7 +724,7 @@ def main():
         final = ({"validation": {}, "validation_samples": 0} if session_paused else
                  validate(model, validation_loader, args.device, args.report_samples))
         unchanged = original_hash == state_hash(model.base)
-        if not unchanged:
+        if not args.train_base and not unchanged:
             raise RuntimeError("Frozen Orb state changed")
         saved = torch.load(args.output / "head.pt", map_location="cpu", weights_only=True)
         report = {"runner": "hip_orb.train", "loader": "OrbMolDataset",
@@ -672,6 +748,7 @@ def main():
                   "loss_type": args.loss_type, "loss_scale": args.loss_scale, "mass_weighting": mass_weighting,
                   "train_loss": history, loss_key: history,
                   "validation_history": validation_history, **final,
+                  "train_base": args.train_base, "train_base_config": train_base_config,
                   "frozen_state_unchanged": unchanged, "separate_validation_set": True,
                   "final_validation_completed": not session_paused,
                   "training_complete": not session_paused,

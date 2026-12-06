@@ -61,14 +61,20 @@ def packed_indices(sizes):
 
 def collate_packed(samples, *, indices=True):
     sizes = tuple(len(s["coords"]) for s in samples)
+    concat_keys = ("coords", "atomic_numbers", "hessian_upper")
+    if samples and "forces" in samples[0]:
+        concat_keys = concat_keys + ("forces",)
+    stack_keys = ("charge", "spin", "omol_index")
+    if samples and "energy" in samples[0]:
+        stack_keys = stack_keys + ("energy",)
     result = {
         key: torch.from_numpy(np.concatenate([np.asarray(s[key]) for s in samples]))
-        for key in ("coords", "atomic_numbers", "hessian_upper")
+        for key in concat_keys
     }
     result.update(
         {
             key: torch.from_numpy(np.stack([s[key] for s in samples]))
-            for key in ("charge", "spin", "omol_index")
+            for key in stack_keys
         }
     )
     result["sizes"] = torch.tensor(sizes)
@@ -239,7 +245,8 @@ def atomic_mass_table(device):
 
 
 def packed_update(model, optimizer, batch, device="cuda", seed=7, loss_type="block_rmse", *, scaler=None,
-                  loss_scale=1.0):
+                  loss_scale=1.0, energy_loss_weight=0.0, forces_loss_weight=0.0,
+                  hessian_loss_weight=1.0, rotational_grad_weight=0.0, return_terms=False):
     with torch.profiler.record_function("packed_prepare"):
         batch = prepare_packed(batch, seed)
     with torch.profiler.record_function("packed_graph_and_indices"):
@@ -257,8 +264,12 @@ def packed_update(model, optimizer, batch, device="cuda", seed=7, loss_type="blo
             indices = device_indices(batch["sizes"], device)
         if "dense_a" in indices:
             graph._hip_dense_topology = indices["dense_a"], indices["dense_b"]
-    with torch.profiler.record_function("packed_frozen_backbone"):
-        feature = model.features(graph, sizes=batch["sizes"])
+    train_base = getattr(model, "_train_base", False)
+    base_out = None
+    with torch.profiler.record_function("packed_backbone"):
+        if train_base:
+            base_out = model.base(graph)
+        feature = model.features(graph, sizes=batch["sizes"], base_out=base_out)
     with torch.profiler.record_function("packed_head_and_loss"):
         upper = batch["hessian_upper"].to(device, non_blocking=True)
         r = batch["rotation"].to(device, non_blocking=True)
@@ -267,12 +278,37 @@ def packed_update(model, optimizer, batch, device="cuda", seed=7, loss_type="blo
         if compact:
             feature.packed_layout = indices
             blocks, diagonal = model.head._batched_forward(feature, as_tensor="pair-blocks")
-            loss = compact_loss(blocks, diagonal, upper, r, indices, loss_type, masses)
+            h_loss = compact_loss(blocks, diagonal, upper, r, indices, loss_type, masses)
         else:
             target = upper[indices["upper_ids"]].reshape(-1, 3, 3)
             target = r @ target @ r.T
             blocks = packed_blocks(model, feature, indices, batch["sizes"])
-            loss = packed_loss(blocks, target, indices, loss_type, masses)
+            h_loss = packed_loss(blocks, target, indices, loss_type, masses)
+        terms = {"h_loss": float(h_loss.detach())}
+        if train_base:
+            loss = hessian_loss_weight * h_loss
+            if energy_loss_weight > 0:
+                energy_head = model.base.heads[model.base.energy_name]
+                interaction_pred = base_out[model.base.energy_name].reshape(-1)
+                target_energy = batch["energy"].to(device=device, dtype=torch.float64, non_blocking=True).reshape(-1)
+                reference = energy_head.reference(graph.atomic_numbers, graph.n_node).reshape(-1).double()
+                interaction_target = (target_energy - reference).to(interaction_pred.dtype)
+                energy_err_per_atom = (interaction_pred - interaction_target) / graph.n_node.to(interaction_pred.dtype)
+                e_loss = F.huber_loss(energy_err_per_atom, torch.zeros_like(energy_err_per_atom), delta=0.01)
+                loss = loss + energy_loss_weight * e_loss
+                terms["e_loss"] = float(e_loss.detach())
+            if forces_loss_weight > 0:
+                pred_forces = base_out[model.base.grad_forces_name]
+                target_forces = batch["forces"].to(device=device, dtype=pred_forces.dtype, non_blocking=True) @ r.T
+                f_loss = F.huber_loss(pred_forces, target_forces, delta=0.01)
+                loss = loss + forces_loss_weight * f_loss
+                terms["f_loss"] = float(f_loss.detach())
+            if rotational_grad_weight > 0 and model.base.grad_rotation_name in base_out:
+                rot_loss = torch.linalg.norm(base_out[model.base.grad_rotation_name], dim=(1, 2)).mean()
+                loss = loss + rotational_grad_weight * rot_loss
+                terms["rot_loss"] = float(rot_loss.detach())
+        else:
+            loss = h_loss
         loss = loss * loss_scale
     # Check before backward without poisoning CUDA with a device-side assertion.
     # The runner can then save the last valid optimizer state and failing batch.
@@ -287,8 +323,9 @@ def packed_update(model, optimizer, batch, device="cuda", seed=7, loss_type="blo
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
         try:
+            grad_params = [p for p in model.parameters() if p.requires_grad] if train_base else model.head.parameters()
             torch.nn.utils.clip_grad_norm_(
-                model.head.parameters(), 10.0, error_if_nonfinite=scaler is None
+                grad_params, 10.0, error_if_nonfinite=scaler is None
             )
         except RuntimeError as error:
             if "non-finite" not in str(error):
@@ -301,6 +338,8 @@ def packed_update(model, optimizer, batch, device="cuda", seed=7, loss_type="blo
             scaler.update()
         from hip_orb.mixed_precision import invalidate_trainable_precision_caches
         invalidate_trainable_precision_caches(model)
+    if return_terms:
+        return loss_value, len(batch["sizes"]), terms
     return loss_value, len(batch["sizes"])
 
 

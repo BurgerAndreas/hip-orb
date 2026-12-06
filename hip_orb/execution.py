@@ -158,7 +158,11 @@ def configure_execution(
             def normalized(self, x):
                 return rms_norm(x, self.normalized_shape, self.weight, self.eps)
 
+            base_trainable = any(p.requires_grad for p in model.base.parameters())
+            head_norms = {m for m in head.modules() if isinstance(m, torch.nn.RMSNorm)}
             for module, _ in originals["rms_norms"]:
+                if base_trainable and module not in head_norms:
+                    continue
                 module.forward = MethodType(normalized, module)
         head._tensor_training = True
         head._edge_gather = edge_values
