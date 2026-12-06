@@ -69,7 +69,10 @@ class BackboneEdgeResidual(nn.Module):
         self.projection = nn.Linear(latent_dim, latent_dim, bias=False)
 
     def forward(self, geometric, backbone_edges, senders, receivers, dense_senders,
-                dense_receivers, total_nodes, *, dense_sizes=None):
+                dense_receivers, total_nodes, *, dense_sizes=None, slots=None):
+        if slots is not None:
+            residual = self.projection(self.norm(backbone_edges))
+            return geometric.index_add(0, slots, residual)
         if dense_sizes is not None:
             from hip_orb.batched_pairs import dense_edge_slots
             slots = dense_edge_slots(dense_sizes, senders, receivers)

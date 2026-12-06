@@ -54,6 +54,10 @@ def batch_topology(features):
     elif getattr(features, "dense_ordered", False):
         fwd = dense_edge_slots(sizes, i, j)
         rev = dense_edge_slots(sizes, j, i)
+    elif getattr(features, "dense_to_kept", None) is not None:
+        dense_to_kept = features.dense_to_kept
+        fwd = dense_to_kept[dense_edge_slots(sizes, i, j)]
+        rev = dense_to_kept[dense_edge_slots(sizes, j, i)]
     else:
         node_owner = indices["node_owner"]
         require((node_owner[features.senders] == node_owner[features.receivers]).all(),

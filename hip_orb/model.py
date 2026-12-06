@@ -31,6 +31,7 @@ class Features:
     total_charge: torch.Tensor | None = None
     spin_multiplicity: torch.Tensor | None = None
     state_embedding: torch.Tensor | None = None
+    dense_to_kept: torch.Tensor | None = None
 
 
 def mlp(inputs, hidden, outputs):
@@ -375,6 +376,19 @@ class HessianHead(nn.Module):
     def _batched_forward(self, features, *, residual_only=False, as_tensor=False):
         sizes, i, j, forward, reverse, delta, distance = batch_topology(features)
         charges = features.charges.reshape(-1)
+        env_cutoff = (self.cutoff if self.cutoff is not None else self.radial_cutoff) if self.readout_envelope else self.cutoff
+        prune_pairs = (not self.neighbor_pooling) and (not self.all_to_all) and (env_cutoff is not None) and len(i) > 0
+        pruned = False
+        active_idx = None
+        if prune_pairs:
+            active_idx = torch.nonzero(distance.reshape(-1) < env_cutoff, as_tuple=False).reshape(-1)
+            pruned = len(active_idx) < len(i)
+        if pruned:
+            i_p, j_p = i[active_idx], j[active_idx]
+            fwd_p, rev_p = forward[active_idx], reverse[active_idx]
+            delta_p, dist_p = delta[active_idx], distance[active_idx]
+        else:
+            i_p, j_p, fwd_p, rev_p, delta_p, dist_p = i, j, forward, reverse, delta, distance
         state = self._readout_state(features)
         node_state = pair_state = joined_state = None
         owners = None
@@ -382,14 +396,14 @@ class HessianHead(nn.Module):
             owners = torch.arange(len(features.sizes), device=features.nodes.device).repeat_interleave(
                 features.sizes.to(device=features.nodes.device), output_size=len(features.nodes))
             joined = self.fuse_pairs or getattr(self, "_join_radial_pairs", False)
-            rows = len(i) * (2 if joined else 1)
+            rows = len(i_p) * (2 if joined else 1)
             if getattr(self, "_fused_state_inputs", False) and rows >= 16384:
-                pair_owners = owners[i]
+                pair_owners = owners[i_p]
                 pair_state = (state, pair_owners)
                 joined_state = (state, torch.cat((pair_owners, pair_owners)))
             else:
                 node_state = state[owners]
-                pair_state = node_state[i]
+                pair_state = node_state[i_p]
                 if self.readout_state_mode == "concat" or self.pair_state_conditioning != "none":
                     joined_state = torch.cat((pair_state, pair_state))
         self.pair_adapter[0]._hip_input_grad_columns = None
@@ -422,12 +436,12 @@ class HessianHead(nn.Module):
                               charges[a, None], charges[b, None], present[:, None].to(edge.dtype)), dim=-1)
 
         if self.fuse_pairs:
-            joined = self.pair_inputs(features.nodes, features.edges, charges, i, j,
-                                      forward, reverse, delta, distance)
+            joined = self.pair_inputs(features.nodes, features.edges, charges, i_p, j_p,
+                                      fwd_p, rev_p, delta_p, dist_p)
             directed = self._refine_pair(self._adapt_pair(joined, joined_state), joined_state)
-            first, second = directed.chunk(2) if len(i) else (directed, directed)
+            first, second = directed.chunk(2) if len(i_p) else (directed, directed)
         else:
-            unit = delta / distance
+            unit = delta_p / dist_p
             if self.shared_geometry:
                 if features.geometry is None:
                     raise ValueError("Shared geometry features are missing")
@@ -437,29 +451,30 @@ class HessianHead(nn.Module):
                     gather = lambda values, ids: values[ids]
                 if getattr(self, "_project_geometry_first", False) and features.dense_ordered:
                     projected = self.geometry_projection(features.geometry)
-                    first_radial = gather(projected, forward)
-                    second_radial = gather(projected, reverse)
+                    first_radial = gather(projected, fwd_p)
+                    second_radial = gather(projected, rev_p)
                 else:
-                    first_radial = self.geometry_projection(gather(features.geometry, forward))
-                    second_radial = self.geometry_projection(gather(features.geometry, reverse))
+                    first_radial = self.geometry_projection(gather(features.geometry, fwd_p))
+                    second_radial = self.geometry_projection(gather(features.geometry, rev_p))
             else:
-                first_radial = second_radial = self.radial_embedding(distance)
+                first_radial = second_radial = self.radial_embedding(dist_p)
             if getattr(self, "_join_radial_pairs", False):
-                if getattr(self, "_fused_trainable_pairs", False) and features.dense_ordered:
+                if getattr(self, "_fused_trainable_pairs", False) and features.dense_ordered and not pruned and len(i_p):
                     from hip_orb.dense_pair_inputs import dense_pair_inputs
-                    joined = dense_pair_inputs(features.nodes, features.edges, charges, i, j,
-                                               forward, reverse, unit.contiguous(), first_radial,
+                    joined = dense_pair_inputs(features.nodes, features.edges, charges, i_p, j_p,
+                                               fwd_p, rev_p, unit.contiguous(), first_radial,
                                                second_radial, sizes)
                 else:
-                    joined = torch.cat((inputs(i, j, forward, unit, first_radial),
-                                        inputs(j, i, reverse, -unit, second_radial)))
+                    joined = torch.cat((inputs(i_p, j_p, fwd_p, unit, first_radial),
+                                        inputs(j_p, i_p, rev_p, -unit, second_radial)))
                 directed = self._refine_pair(self._adapt_pair(joined, joined_state), joined_state)
-                first, second = directed.split(len(i)) if len(i) else (directed, directed)
+                first, second = directed.split(len(i_p)) if len(i_p) else (directed, directed)
             else:
-                first = self._refine_pair(self._adapt_pair(inputs(i, j, forward, unit, first_radial), pair_state), pair_state)
-                second = self._refine_pair(self._adapt_pair(inputs(j, i, reverse, -unit, second_radial), pair_state), pair_state)
+                first = self._refine_pair(self._adapt_pair(inputs(i_p, j_p, fwd_p, unit, first_radial), pair_state), pair_state)
+                second = self._refine_pair(self._adapt_pair(inputs(j_p, i_p, rev_p, -unit, second_radial), pair_state), pair_state)
         self.pair_adapter[0]._hip_radial_source = None
-        node_inputs = torch.cat((features.nodes, charges[:, None]), dim=-1)
+        need_node_readout = not self.structural_asr
+        node_inputs = torch.cat((features.nodes, charges[:, None]), dim=-1) if (self.neighbor_pooling or need_node_readout) else None
         if self.neighbor_pooling:
             def context_mlp(module, value):
                 if self.checkpoint_context and self.training and torch.is_grad_enabled():
@@ -468,41 +483,43 @@ class HessianHead(nn.Module):
                 return module(value)
             # Local weighted means prevent the context scale from growing with molecule size.
             pool_cutoff = self.cutoff if self.cutoff is not None else self.radial_cutoff
-            weights = 0.5 * (torch.cos(torch.pi * distance / pool_cutoff) + 1)
-            weights = weights * (distance < pool_cutoff).to(weights.dtype)
+            weights = 0.5 * (torch.cos(torch.pi * dist_p / pool_cutoff) + 1)
+            weights = weights * (dist_p < pool_cutoff).to(weights.dtype)
             if self.all_to_all:
-                weights = torch.ones_like(distance)
+                weights = torch.ones_like(dist_p)
             count = weights.new_zeros((len(features.nodes), 1))
-            count = count.index_add(0, i, weights).index_add(0, j, weights)
+            count = count.index_add(0, i_p, weights).index_add(0, j_p, weights)
             def pool(first, second):
-                return pool_directed_pairs(first, second, i, j, weights, count)
+                return pool_directed_pairs(first, second, i_p, j_p, weights, count)
             pooled = pool(first, second)
             node_inputs = context_mlp(self.node_update, torch.cat((node_inputs, pooled), dim=-1))
             if getattr(self, "_join_context_pairs", getattr(self, "_join_radial_pairs", False)):
-                joined = torch.cat((torch.cat((first, node_inputs[i], node_inputs[j]), dim=-1),
-                                    torch.cat((second, node_inputs[j], node_inputs[i]), dim=-1)))
+                joined = torch.cat((torch.cat((first, node_inputs[i_p], node_inputs[j_p]), dim=-1),
+                                    torch.cat((second, node_inputs[j_p], node_inputs[i_p]), dim=-1)))
                 updated = context_mlp(self.pair_update, joined)
-                a, b = updated.split(len(i)) if len(i) else (updated, updated)
+                a, b = updated.split(len(i_p)) if len(i_p) else (updated, updated)
                 first, second = first + a, second + b
             else:
-                first = first + context_mlp(self.pair_update, torch.cat((first, node_inputs[i], node_inputs[j]), dim=-1))
-                second = second + context_mlp(self.pair_update, torch.cat((second, node_inputs[j], node_inputs[i]), dim=-1))
+                first = first + context_mlp(self.pair_update, torch.cat((first, node_inputs[i_p], node_inputs[j_p]), dim=-1))
+                second = second + context_mlp(self.pair_update, torch.cat((second, node_inputs[j_p], node_inputs[i_p]), dim=-1))
             for context in self.extra_context_rounds:
                 pooled = pool(first, second)
-                node_inputs, first, second = context(node_inputs, pooled, first, second, i, j)
+                node_inputs, first, second = context(node_inputs, pooled, first, second, i_p, j_p)
         conditioning = self._readout_parameters(features)
         fused_affine = (conditioning is not None and getattr(self, "_fused_affine_readout", False)
-                        and len(i) >= getattr(self, "_fused_affine_min_pairs", 4096))
+                        and len(i_p) >= getattr(self, "_fused_affine_min_pairs", 4096))
         if conditioning is not None:
             pair_scale, pair_shift, node_scale, node_shift = conditioning
             if owners is None:
                 owners = torch.arange(len(features.sizes), device=features.nodes.device).repeat_interleave(
                     features.sizes.to(device=features.nodes.device), output_size=len(features.nodes))
-            pair_owners = owners[i]
+            pair_owners = owners[i_p]
             if not fused_affine:
-                first = first * (1 + pair_scale[pair_owners]) + pair_shift[pair_owners]
-                second = second * (1 + pair_scale[pair_owners]) + pair_shift[pair_owners]
-                node_inputs = node_inputs * (1 + node_scale[owners]) + node_shift[owners]
+                if len(i_p):
+                    first = first * (1 + pair_scale[pair_owners]) + pair_shift[pair_owners]
+                    second = second * (1 + pair_scale[pair_owners]) + pair_shift[pair_owners]
+                if need_node_readout:
+                    node_inputs = node_inputs * (1 + node_scale[owners]) + node_shift[owners]
         if fused_affine:
             from hip_orb.affine_readout import affine_readout
 
@@ -518,29 +535,43 @@ class HessianHead(nn.Module):
                 return value.reshape(-1, 3, 3)
 
             first_blocks, second_blocks = pair_projection(first), pair_projection(second)
-            layer = self.node_head[0]
-            node_values = affine_readout(node_inputs, node_scale, node_shift, owners,
-                                         layer.weight, layer.bias, silu=True, compact=True)
-            for layer in list(self.node_head.children())[2:]:
-                node_values = layer(node_values)
-            diagonal = node_values.reshape(-1, 3, 3)
+            if need_node_readout:
+                layer = self.node_head[0]
+                node_values = affine_readout(node_inputs, node_scale, node_shift, owners,
+                                             layer.weight, layer.bias, silu=True, compact=True)
+                for layer in list(self.node_head.children())[2:]:
+                    node_values = layer(node_values)
+                diagonal = node_values.reshape(-1, 3, 3)
         else:
-            first_blocks = self._read_pair(first, pair_state).reshape(-1, 3, 3)
-            second_blocks = self._read_pair(second, pair_state).reshape(-1, 3, 3)
-            diagonal = self._read_node(node_inputs, node_state).reshape(-1, 3, 3)
-        blocks = (first_blocks + second_blocks.transpose(-1, -2)) * 0.5
-        diagonal = (diagonal + diagonal.transpose(-1, -2)) * 0.5
-        if self.readout_envelope:
-            env_cutoff = self.cutoff if self.cutoff is not None else self.radial_cutoff
-            env = 0.5 * (torch.cos(torch.pi * distance / env_cutoff) + 1.0)
-            env = env * (distance < env_cutoff).to(distance.dtype)
-            blocks = blocks * env[:, :, None]
-        elif self.cutoff is not None:
-            blocks = torch.where((distance < self.cutoff)[:, :, None], blocks, 0)
+            if len(i_p):
+                first_blocks = self._read_pair(first, pair_state).reshape(-1, 3, 3)
+                second_blocks = self._read_pair(second, pair_state).reshape(-1, 3, 3)
+            else:
+                first_blocks = second_blocks = features.nodes.new_zeros((0, 3, 3))
+            if need_node_readout:
+                diagonal = self._read_node(node_inputs, node_state).reshape(-1, 3, 3)
+        active_blocks = (first_blocks + second_blocks.transpose(-1, -2)) * 0.5
+        if need_node_readout:
+            diagonal = (diagonal + diagonal.transpose(-1, -2)) * 0.5
+        if len(i_p):
+            if self.readout_envelope:
+                env = 0.5 * (torch.cos(torch.pi * dist_p / env_cutoff) + 1.0)
+                if not prune_pairs:
+                    env = env * (dist_p < env_cutoff).to(dist_p.dtype)
+                active_blocks = active_blocks * env[:, :, None]
+            elif self.cutoff is not None and not prune_pairs:
+                active_blocks = torch.where((dist_p < self.cutoff)[:, :, None], active_blocks, 0)
         if self.structural_asr:
-            row_sum = blocks.new_zeros((len(features.nodes), 3, 3))
-            row_sum = row_sum.index_add(0, i, blocks).index_add(0, j, blocks.transpose(-1, -2))
+            row_sum = active_blocks.new_zeros((len(features.nodes), 3, 3))
+            if len(i_p):
+                row_sum = row_sum.index_add(0, i_p, active_blocks).index_add(0, j_p, active_blocks.transpose(-1, -2))
             diagonal = -row_sum
+        if pruned:
+            blocks = active_blocks.new_zeros((len(i), 3, 3))
+            if len(active_idx):
+                blocks = blocks.index_copy(0, active_idx, active_blocks)
+        else:
+            blocks = active_blocks
         if not residual_only:
             coulomb, coulomb_diagonal = fixed_charge_blocks(features.positions, charges, i, j,
                                                             features.constant, features.sigma)
@@ -760,6 +791,10 @@ class HIPOrb(nn.Module):
         senders, receivers = graph.senders, graph.receivers
         dense_graph = None
         is_complete_dense = False
+        dense_to_kept = None
+        bb_to_kept = None
+        precomputed_vectors = None
+        precomputed_d_msg = None
         if hasattr(self.head, "orb_distance_encoder"):
             from hip_orb.orb_extension import dense_message_topology
             shape = graph.n_node if sizes is None else sizes
@@ -768,12 +803,24 @@ class HIPOrb(nn.Module):
                 owners = torch.arange(len(shape), device=senders.device).repeat_interleave(shape.to(senders.device))
                 edge_counts = torch.bincount(owners[senders], minlength=len(shape))
             elif self.head.cutoff is not None:
-                a, b = dense_message_topology(tuple(shape.tolist()), str(graph.senders.device))
+                from hip_orb.batched_pairs import dense_edge_slots
+                sizes_tuple = tuple(shape.tolist())
+                a, b = dense_message_topology(sizes_tuple, str(graph.senders.device))
                 pos = graph.node_features["positions"]
-                total = len(pos)
-                bb_keys = graph.senders.long() * total + graph.receivers.long()
-                keep = ((pos[a] - pos[b]).norm(dim=-1) < self.head.cutoff) | torch.isin(a * total + b, bb_keys)
-                senders, receivers = a[keep].contiguous(), b[keep].contiguous()
+                delta_ab = pos[b] - pos[a]
+                dist_ab = delta_ab.norm(dim=-1)
+                bb_slots = dense_edge_slots(sizes_tuple, graph.senders, graph.receivers)
+                keep = dist_ab < self.head.cutoff
+                if len(bb_slots):
+                    keep[bb_slots] = True
+                kept_slots = torch.nonzero(keep, as_tuple=False).reshape(-1)
+                senders, receivers = a[kept_slots].contiguous(), b[kept_slots].contiguous()
+                dense_to_kept = torch.full((len(a),), -1, device=a.device, dtype=torch.long)
+                if len(kept_slots):
+                    dense_to_kept[kept_slots] = torch.arange(len(kept_slots), device=a.device, dtype=torch.long)
+                bb_to_kept = dense_to_kept[bb_slots]
+                precomputed_vectors = delta_ab[kept_slots].contiguous()
+                precomputed_d_msg = dist_ab[kept_slots].unsqueeze(-1)
                 owners = torch.arange(len(shape), device=senders.device).repeat_interleave(shape.to(senders.device))
                 edge_counts = torch.bincount(owners[senders], minlength=len(shape))
             else:
@@ -783,7 +830,10 @@ class HIPOrb(nn.Module):
             dense_graph = copy(graph)
             dense_graph.senders, dense_graph.receivers = senders, receivers
             dense_graph.n_edge = edge_counts
-            dense_graph.edge_features = {"vectors": graph.node_features["positions"][receivers] - graph.node_features["positions"][senders]}
+            dense_graph.edge_features = {
+                "vectors": precomputed_vectors if precomputed_vectors is not None
+                else graph.node_features["positions"][receivers] - graph.node_features["positions"][senders]
+            }
         captured, hooks = [], []
         if hasattr(self.head, "backbone_mixture"):
             count = self.head.config["backbone_layer_mix"]
@@ -791,7 +841,10 @@ class HIPOrb(nn.Module):
                      for layer in self.base.model.gnn_stacks[-count:]]
         try:
             with torch.no_grad():
-                out = self.base.model(graph)
+                if getattr(self.base.model, "_supports_skip_decode", False):
+                    out = self.base.model(graph, decode=False)
+                else:
+                    out = self.base.model(graph)
         finally:
             for hook in hooks:
                 hook.remove()
@@ -801,7 +854,7 @@ class HIPOrb(nn.Module):
             if hasattr(self.head, "orb_message_layer"):
                 from orb_models.common.models.nn_util import get_cutoff
                 if dense_graph is not None and self.head.cutoff is not None:
-                    d_msg = dense_graph.edge_features["vectors"].norm(dim=-1, keepdim=True)
+                    d_msg = precomputed_d_msg if precomputed_d_msg is not None else dense_graph.edge_features["vectors"].norm(dim=-1, keepdim=True)
                     message_cutoff = 0.5 * (torch.cos(torch.pi * d_msg / self.head.cutoff) + 1.0)
                     message_cutoff = message_cutoff * (d_msg < self.head.cutoff).to(d_msg.dtype)
                 elif dense_graph is not None:
@@ -831,7 +884,8 @@ class HIPOrb(nn.Module):
         if dense_graph is not None:
             from hip_orb.block_layout import require
             vectors = dense_graph.edge_features["vectors"].detach()
-            require((vectors.norm(dim=-1) > 0).all(), "Dense Orb edges require distinct positions")
+            vec_norms = precomputed_d_msg.detach() if precomputed_d_msg is not None else vectors.norm(dim=-1)
+            require((vec_norms > 0).all(), "Dense Orb edges require distinct positions")
             if self.head.shared_geometry:
                 geometry = self.head.shared_geometry_encoder(vectors)
                 geometric = self.head.orb_distance_encoder(geometry)
@@ -839,7 +893,8 @@ class HIPOrb(nn.Module):
                 geometric = self.head.orb_distance_encoder(vectors)
             edges = (self.head.orb_backbone_edge_residual(
                 geometric, edges, graph.senders, graph.receivers, senders, receivers, len(nodes),
-                dense_sizes=tuple(shape.tolist()) if (is_complete_dense and getattr(self, "_dense_indexing", False)) else None)
+                dense_sizes=tuple(shape.tolist()) if (is_complete_dense and getattr(self, "_dense_indexing", False)) else None,
+                slots=bb_to_kept)
                 if hasattr(self.head, "orb_backbone_edge_residual") else geometric)
             # CPU-prepared lookup IDs refer to the original Orb edges, not this new graph.
             pairs = None
@@ -880,6 +935,7 @@ class HIPOrb(nn.Module):
             graph.system_features.get("total_charge"),
             graph.system_features.get("spin_multiplicity"),
             state_embedding,
+            dense_to_kept,
         )
 
     def forward(self, graph):

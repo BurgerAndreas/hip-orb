@@ -472,14 +472,17 @@ class MoleculeGNS(base.ModelMixin):
             activation=activation,
         )
 
-    def forward(self, batch: AtomGraphs) -> dict[str, torch.Tensor]:
+    _supports_skip_decode = True
+
+    def forward(self, batch: AtomGraphs, *, decode: bool = True) -> dict[str, torch.Tensor]:
         """Encode a graph using molecular GNS.
 
         Args:
             batch: Input molecular graph
+            decode: Whether to run the output decoder head.
 
         Returns:
-            Dictionary containing node_features, edge_features, and predictions
+            Dictionary containing node_features, edge_features, and optionally predictions
         """
         # Featurize inputs
         edge_features = self.featurize_edges(batch)
@@ -505,14 +508,13 @@ class MoleculeGNS(base.ModelMixin):
                 cond_edges=cond_edges,
             )
 
-        # Decode
-        pred = self._decoder(nodes)
-
-        return {
+        result = {
             "node_features": nodes,
             "edge_features": edges,
-            "pred": pred,
         }
+        if decode:
+            result["pred"] = self._decoder(nodes)
+        return result
 
     def featurize_nodes(self, batch: AtomGraphs) -> torch.Tensor:
         """Featurize the nodes of a graph."""
