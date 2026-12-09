@@ -449,8 +449,16 @@ def main():
                 if isinstance(module, LinearReferenceEnergy):
                     continue
                 if hasattr(module, "reset_parameters"):
-                    module.reset_parameters()
-                    reset_count += 1
+                    try:
+                        module.reset_parameters()
+                        reset_count += 1
+                    except ValueError:
+                        for p in module.parameters(recurse=False):
+                            if p.ndim >= 2:
+                                torch.nn.init.kaiming_uniform_(p, a=math.sqrt(5))
+                            else:
+                                torch.nn.init.zeros_(p)
+                        reset_count += 1
             print(json.dumps({"event": "base_random_init", "modules_reset": reset_count}), flush=True)
         model.set_train_base(True)
     execution_config = configure_execution(model, args.execution_mode)
