@@ -266,9 +266,10 @@ def packed_update(model, optimizer, batch, device="cuda", seed=7, loss_type="blo
         if "dense_a" in indices:
             graph._hip_dense_topology = indices["dense_a"], indices["dense_b"]
     train_base = getattr(model, "_train_base", False)
+    need_ef = train_base and (energy_loss_weight > 0 or forces_loss_weight > 0 or rotational_grad_weight > 0)
     base_out = None
     with torch.profiler.record_function("packed_backbone"):
-        if train_base:
+        if need_ef:
             base_out = model.base(graph)
         feature = model.features(graph, sizes=batch["sizes"], base_out=base_out)
     with torch.profiler.record_function("packed_head_and_loss"):

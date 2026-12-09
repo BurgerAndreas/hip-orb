@@ -269,6 +269,8 @@ def main():
                         help="Weight on equigrad rotational gradient RMS when --train-base is enabled")
     parser.add_argument("--base-loss-mode", choices=("huber", "orbmol_native"), default="huber",
                         help="E/F loss formulation when --train-base is enabled (raw huber_0.01 vs OrbMol-v2 native normalized huber_0.01 + condhuber_0.01)")
+    parser.add_argument("--base-init", choices=("pretrained", "random"), default="pretrained",
+                        help="Initialize Orb base weights from pretrained checkpoint or random (for from-scratch ablations)")
     if initial.config:
         config = json.loads(initial.config.read_text())
         allowed = {action.dest for action in parser._actions if not action.required}
@@ -329,7 +331,8 @@ def main():
     if args.train_base and (not math.isfinite(base_lr) or base_lr <= 0):
         parser.error("Base learning rate must be positive and finite")
     train_base_config = (
-        {"enabled": True, "base_lr": base_lr, "energy_loss_weight": args.energy_loss_weight,
+        {"enabled": True, "base_lr": base_lr, "base_init": args.base_init,
+         "energy_loss_weight": args.energy_loss_weight,
          "forces_loss_weight": args.forces_loss_weight, "hessian_loss_weight": args.hessian_loss_weight,
          "rotational_grad_weight": args.rotational_grad_weight, "base_loss_mode": args.base_loss_mode}
         if args.train_base else None
@@ -439,6 +442,16 @@ def main():
                               structural_asr=args.structural_asr,
                               orb_message_graph=args.orb_message_graph, **weights)
     if args.train_base:
+        if args.base_init == "random":
+            from orb_models.forcefield.models.forcefield_heads import LinearReferenceEnergy
+            reset_count = 0
+            for module in model.base.modules():
+                if isinstance(module, LinearReferenceEnergy):
+                    continue
+                if hasattr(module, "reset_parameters"):
+                    module.reset_parameters()
+                    reset_count += 1
+            print(json.dumps({"event": "base_random_init", "modules_reset": reset_count}), flush=True)
         model.set_train_base(True)
     execution_config = configure_execution(model, args.execution_mode)
     model.head._radial_only_backward = args.radial_only_backward
