@@ -1,8 +1,16 @@
 # HIP–OrbMol
 
-This fork adds Hessian readouts to frozen OrbMol-v2 v0.7.0.
-The Hessian graph is fully connected by default and separate from the backbone graph.
+This fork adds Hessian readouts to frozen OrbMol-v2 v0.7.0, using a 12 Å smooth-envelope residual graph with structural acoustic sum rules and an all-pair analytical fixed-charge Coulomb Hessian.
 See [HIP.md](HIP.md) for details.
+
+## OMol25 Frozen-Backbone Checkpoints (OrbMol-v2)
+
+The OMol25 checkpoints are hosted in [`andreasburger/hip`](https://huggingface.co/andreasburger/hip/tree/main/hip-orb/omol25) and preserve exact OrbMol-v2 energies and forces (zero energy/force drift):
+
+| Model | Description | Hugging Face path |
+|---|---|---|
+| **HIP-Orb-DFT** *(Recommended default)* | Phase 3 (2M) + 1k replay-anchored $\omega$B97M-D4 DFT fine-tuned | `hip-orb/omol25/hip-orb-dft/head.pt` |
+| **HIP-Orb** | Pure Phase 3 (2M) OrbMol-v2 autograd Hessian surrogate (no DFT fine-tuning) | `hip-orb/omol25/hip-orb/head.pt` |
 
 ## Train the Hessian head
 
