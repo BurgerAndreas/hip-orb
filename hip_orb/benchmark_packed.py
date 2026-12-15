@@ -24,6 +24,7 @@ from hip_orb.graphs import (
     refresh_message_vectors,
 )
 from hip_orb.losses import hessian_error_loss
+from hip_orb.metrics import rotate_hessians
 from hip_orb.model import HIPOrb
 from hip_orb.packed_training import (
     clear_device_indices,
@@ -116,13 +117,13 @@ def audit(model, dataset, requested=(3, 20, 70)):
         torch.testing.assert_close(result, expected_blocks, atol=1e-4, rtol=1e-4)
         r = raw["rotation"].cuda()
         upper = raw["hessian_upper"].cuda()
-        target = r @ upper[indices["upper_ids"]].reshape(-1, 3, 3) @ r.T
+        target = rotate_hessians(upper[indices["upper_ids"]].reshape(-1, 3, 3), r)
         target_list = []
         offset = 0
         for n in sizes.tolist():
             count = 3 * n * (3 * n + 1) // 2
             h = unpack_hessian(upper[offset : offset + count], n)
-            h = torch.einsum("ab,ibjd,cd->iajc", r, h.reshape(n, 3, n, 3), r).reshape(3 * n, 3 * n)
+            h = rotate_hessians(h, r)
             target_list.append(h)
             offset += count
         loss = packed_loss(result, target, indices)

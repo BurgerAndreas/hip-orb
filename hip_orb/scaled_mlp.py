@@ -306,6 +306,8 @@ def scaled_mlp_layers(model, *, fused_reductions=True, fused_activations=True):
     changed = []
     try:
         for name, module in model.named_modules():
+            if "readout_conditioner" in name.split("."):
+                continue
             if not name.startswith("head.") or not isinstance(module, torch.nn.Sequential):
                 continue
             layers = list(module.children())

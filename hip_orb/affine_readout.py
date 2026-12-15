@@ -27,7 +27,7 @@ def _forward(X, S, T, OWNER, W, B, Y, PRE, M,
         a = tl.where(mask, a, 0.0)
         w = tl.load(W + cols[None, :] * K + k[:, None],
                     (k[:, None] < K) & (cols[None, :] < N), 0)
-        acc += tl.dot(a, w, input_precision="tf32x3")
+        acc += tl.dot(a, w, input_precision="ieee")
     if BIAS:
         acc += tl.load(B + cols, cols < N, 0)[None, :]
     ids = rows[:, None] * N + cols[None, :]
@@ -81,8 +81,39 @@ def _backward_affine(X, S, OWNER, DA, DX, DS, DT, M, K: tl.constexpr,
                 tl.atomic_add(DT + molecule * K + col, value, col < K, sem="relaxed")
 
 
+@triton.jit
+def _mm(A, B, C, M, N, K, AM, AK, BK, BN, TILE: tl.constexpr):
+    i = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    j = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    acc = tl.full((TILE, TILE), 0, tl.float32)
+    for start in range(tl.cdiv(K, TILE)):
+        k = start * TILE + tl.arange(0, TILE)
+        a = tl.load(A + i[:, None] * AM + k[None, :] * AK,
+                    (i[:, None] < M) & (k[None, :] < K), 0.)
+        b = tl.load(B + k[:, None] * BK + j[None, :] * BN,
+                    (k[:, None] < K) & (j[None, :] < N), 0.)
+        acc = tl.dot(a, b, acc, input_precision="ieee")
+    tl.store(C + i[:, None] * N + j[None, :], acc, (i[:, None] < M) & (j[None, :] < N))
+
+
+def _backward_mm(a, b):
+    # Ordinary @ inherits Orb's TF32 policy even when forward is IEEE.
+    if torch.get_float32_matmul_precision() == "highest":
+        return a @ b
+    m, k = a.shape
+    n = b.shape[1]
+    out = a.new_empty((m, n))
+    _mm[(triton.cdiv(m, 32), triton.cdiv(n, 32))](a, b, out, m, n, k, *a.stride(), *b.stride(), 32)
+    return out
+
+
 def _reference(x, scale, shift, owners, weight, bias, silu):
-    y = F.linear(x * (1 + scale[owners]) + shift[owners], weight, bias)
+    a = x * (1 + scale[owners]) + shift[owners]
+    if x.is_cuda and x.dtype == torch.float32 and torch.get_float32_matmul_precision() != "highest":
+        # Differentiable fallback for higher derivatives and deterministic mode.
+        y = F.linear(a.double(), weight.double(), None if bias is None else bias.double()).float()
+    else:
+        y = F.linear(a, weight, bias)
     return F.silu(y) if silu else y
 
 
@@ -133,10 +164,10 @@ class _AffineReadout(torch.autograd.Function):
             _condition[(triton.cdiv(x.numel(), 1024),)](
                 x, scale, shift, owners, conditioned, len(x), x.shape[1],
                 x.stride(0), scale.stride(0), shift.stride(0), 1024, enable_fp_fusion=False)
-            dw = dz.T @ conditioned
+            dw = _backward_mm(dz.T, conditioned)
         dx = ds = dt = None
         if need_x or need_s or need_t:
-            da = dz @ weight
+            da = _backward_mm(dz, weight)
             dx = torch.empty_like(x, memory_format=torch.contiguous_format) if need_x else None
             ds = scale.new_zeros(scale.shape) if need_s else None
             dt = shift.new_zeros(shift.shape) if need_t else None

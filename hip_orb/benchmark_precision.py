@@ -21,7 +21,7 @@ from hip_orb.benchmark_training import model_hash
 from hip_orb.data import OrbMolDataset, make_loader
 from hip_orb.execution import configure_execution
 from hip_orb.graphs import refresh_message_vectors
-from hip_orb.metrics import hessian_metrics
+from hip_orb.metrics import hessian_metrics, rotate_hessians
 from hip_orb.mixed_precision import LinearPolicy, linear_precision
 from hip_orb.model import HIPOrb
 from hip_orb.packed_training import (
@@ -221,7 +221,7 @@ def forward(model, batch):
     features = model.features(graph, sizes=batch["sizes"])
     blocks = packed_blocks(model, features, indices, batch["sizes"]).float()
     r = prepared["rotation"].cuda()
-    target = r @ batch["hessian_upper"].cuda()[indices["upper_ids"]].reshape(-1, 3, 3) @ r.T
+    target = rotate_hessians(batch["hessian_upper"].cuda()[indices["upper_ids"]].reshape(-1, 3, 3), r)
     return packed_loss(blocks, target.float(), indices), blocks, target, prepared, features
 
 

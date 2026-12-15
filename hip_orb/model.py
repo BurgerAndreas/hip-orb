@@ -4,6 +4,7 @@ from collections import OrderedDict
 from contextlib import nullcontext
 from copy import copy
 from dataclasses import dataclass
+from importlib.util import find_spec
 
 import torch
 from torch import nn
@@ -35,13 +36,37 @@ class Features:
     dense_to_kept: torch.Tensor | None = None
 
 
-def mlp(inputs, hidden, outputs):
+_HAS_TRITON = find_spec("triton") is not None
+
+
+def use_ieee_readout(head, x):
+    # The nine outputs determine both pair and diagonal blocks under ASR.
+    return (head.structural_asr and isinstance(head.edge_head, nn.Linear)
+            and x.is_cuda and x.dtype == torch.float32 and _HAS_TRITON
+            and torch.get_float32_matmul_precision() != "highest"
+            and not torch.is_autocast_enabled())
+
+
+class _ConditionerLinear(nn.Linear):
+    """One row per molecule. Rounding here biases every block of its Hessian."""
+
+    def forward(self, x):
+        # FP64 GEMMs avoid TF32 in both forward and backward without changing
+        # process-wide matmul settings. Keep parameters and outputs in model dtype.
+        dtype = torch.float64 if x.is_cuda or self.weight.dtype == torch.float64 else torch.float32
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            return nn.functional.linear(
+                x.to(dtype), self.weight.to(dtype), self.bias.to(dtype)
+            ).to(self.weight.dtype)
+
+
+def mlp(inputs, hidden, outputs, *, linear=nn.Linear):
     return nn.Sequential(
-        nn.Linear(inputs, hidden),
+        linear(inputs, hidden),
         nn.SiLU(),
-        nn.Linear(hidden, hidden),
+        linear(hidden, hidden),
         nn.SiLU(),
-        nn.Linear(hidden, outputs),
+        linear(hidden, outputs),
     )
 
 
@@ -241,7 +266,9 @@ class HessianHead(nn.Module):
             self.config["readout_conditioning"] = True
             # Preserve the initialization of existing layers and later Orb processors.
             with torch.random.fork_rng(devices=[]):
-                self.readout_conditioner = mlp(2, 64, 2 * (hidden + self.node_head[0].in_features))
+                self.readout_conditioner = mlp(
+                    2, 64, 2 * (hidden + self.node_head[0].in_features), linear=_ConditionerLinear
+                )
                 nn.init.zeros_(self.readout_conditioner[-1].weight)
                 nn.init.zeros_(self.readout_conditioner[-1].bias)
         if readout_state_mode != "none":
@@ -551,8 +578,11 @@ class HessianHead(nn.Module):
                 pooled = pool(first, second)
                 node_inputs, first, second = context(node_inputs, pooled, first, second, i_p, j_p)
         conditioning = self._readout_parameters(features)
-        fused_affine = (conditioning is not None and getattr(self, "_fused_affine_readout", False)
-                        and len(i_p) >= getattr(self, "_fused_affine_min_pairs", 4096))
+        fused_affine = (conditioning is not None and (
+            (getattr(self, "_fused_affine_readout", False)
+             and len(i_p) >= getattr(self, "_fused_affine_min_pairs", 4096))
+            or (len(i_p) > 0 and use_ieee_readout(self, first))
+        ))
         if conditioning is not None:
             pair_scale, pair_shift, node_scale, node_shift = conditioning
             if owners is None:
@@ -575,7 +605,7 @@ class HessianHead(nn.Module):
                 else:
                     layer = self.edge_head[0]
                     value = affine_readout(x, pair_scale, pair_shift, pair_owners,
-                                           layer.weight, layer.bias, silu=True, compact=True)
+                                           layer.weight, layer.bias, silu=True, compact=False)
                     value = self.edge_head[2](value)
                 return value.reshape(-1, 3, 3)
 
@@ -583,7 +613,7 @@ class HessianHead(nn.Module):
             if need_node_readout:
                 layer = self.node_head[0]
                 node_values = affine_readout(node_inputs, node_scale, node_shift, owners,
-                                             layer.weight, layer.bias, silu=True, compact=True)
+                                             layer.weight, layer.bias, silu=True, compact=False)
                 for layer in list(self.node_head.children())[2:]:
                     node_values = layer(node_values)
                 diagonal = node_values.reshape(-1, 3, 3)

@@ -28,6 +28,8 @@ def hessian_metrics(predicted, target, positions, masses):
             error.square().mean().sqrt() / target.square().mean().sqrt().clamp_min(1e-12)
         ),
     }
+    if predicted.is_cuda and predicted.dtype == torch.float32:
+        predicted, target, positions, masses = (v.double() for v in (predicted, target, positions, masses))
     basis = vibrational_basis(positions, masses)
     if not basis.shape[1]:
         return output
@@ -59,13 +61,17 @@ def rotate_hessians(hessians, rotation):
     if (hessians.is_cuda and hessians.dtype == torch.float32 and hessians.is_contiguous()
             and rotation.shape == (3, 3)
             and rotation.device == hessians.device and rotation.dtype == hessians.dtype
-            and not (torch.is_grad_enabled() and (hessians.requires_grad or rotation.requires_grad))):
+            and not (torch.is_grad_enabled() and rotation.requires_grad)):
         from hip_orb.block_rotation import rotate_blocks
         return rotate_blocks(hessians, rotation.contiguous())
     n = hessians.shape[-1] // 3
     blocks = hessians.reshape(*hessians.shape[:-2], n, 3, n, 3).movedim(-3, -2)
     r = rotation[..., None, None, :, :]
-    result = r @ blocks @ r.transpose(-1, -2)
+    if blocks.is_cuda and blocks.dtype == torch.float32:
+        # Non-contiguous inputs, per-molecule rotations or trainable R.
+        result = (r.double() @ blocks.double() @ r.double().transpose(-1, -2)).float()
+    else:
+        result = r @ blocks @ r.transpose(-1, -2)
     return result.movedim(-2, -3).reshape_as(hessians)
 
 
@@ -79,6 +85,8 @@ def batched_hessian_metrics(predicted, target, positions, masses):
                          rmse / target.square().mean((-2, -1)).sqrt().clamp_min(1e-12)), -1)
     # Keep each original SVD and projection. Batched projections select different
     # TF32 algorithms and can change nearly degenerate mode statistics.
+    if predicted.is_cuda and predicted.dtype == torch.float32:
+        predicted, target, positions, masses = (v.double() for v in (predicted, target, positions, masses))
     bases = [vibrational_basis(x, m) for x, m in zip(positions, masses, strict=True)]
     ranks = [predicted.shape[-1] - basis.shape[-1] for basis in bases]
     rows = [dict(zip(('mae', 'rmse', 'relative_rmse'), values, strict=True))

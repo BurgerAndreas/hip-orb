@@ -100,3 +100,48 @@ def test_uniform_validation_covers_sizes_without_dropping_or_repeating_samples()
     assert list(UniformSampleBatches(d, 400, **options)) == batches
     all_ids = [i for b in UniformSampleBatches(d, 2000, **options) for i in b]
     assert sorted(all_ids) == list(range(1000))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required"))])
+def test_conditioner_precision_is_local_and_preserves_gradients(device):
+    torch.manual_seed(223)
+    net = HessianHead(4, 256, readout_conditioning=True).readout_conditioner.to(device)
+    torch.nn.init.normal_(net[-1].weight, std=0.05)
+    x = torch.randn(32, 2, device=device, requires_grad=True)
+    old = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        ref = net(x)
+        g = torch.randn_like(ref)
+        params = (x, *net.parameters())
+        grads = torch.autograd.grad(ref, params, g)
+        torch.set_float32_matmul_precision("high")
+        with torch.autocast(device):
+            out = net(x)
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+        for a, b in zip(torch.autograd.grad(out, params, g), grads, strict=True):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+        assert torch.get_float32_matmul_precision() == "high"
+    finally:
+        torch.set_float32_matmul_precision(old)
+
+
+def test_precision_policies_leave_conditioner_intact():
+    from hip_orb.backward_precision import backward_mlp_precision
+    from hip_orb.fused_linear_silu import fused_linear_silu_layers
+    from hip_orb.mixed_precision import LinearPolicy, linear_precision
+
+    model = torch.nn.Module()
+    model.head = HessianHead(4, 256, readout_conditioning=True)
+    modules = list(model.head.readout_conditioner.modules())
+    original = [m.forward for m in modules]
+    policies = [backward_mlp_precision(model), fused_linear_silu_layers(model),
+                linear_precision(model, head=LinearPolicy(dtype="bf16"))]
+    if torch.cuda.is_available():
+        from hip_orb.scaled_mlp import scaled_mlp_layers
+
+        policies.append(scaled_mlp_layers(model))
+    for policy in policies:
+        with policy:
+            assert [m.forward for m in modules] == original

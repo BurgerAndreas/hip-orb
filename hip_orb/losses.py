@@ -2,6 +2,8 @@
 
 import torch
 
+from hip_orb.metrics import rotate_hessians
+
 LOSS_TYPES = ("mse", "mae", "block_rmse", "mass_weighted_mse", "mass_weighted_block_rmse")
 
 
@@ -9,16 +11,17 @@ def rotate_hessian(matrix, rotation):
     """Rotate all 3-by-3 blocks without building a dense Kronecker matrix."""
     if matrix.ndim != 3 or matrix.shape[-1] != matrix.shape[-2] or matrix.shape[-1] % 3:
         raise ValueError("Hessian rotation requires B-by-3N-by-3N matrices")
-    n = matrix.shape[-1] // 3
     rotation = rotation.to(device=matrix.device, dtype=matrix.dtype)
-    return torch.einsum("ab,kibjd,cd->kiajc", rotation,
-                        matrix.reshape(-1, n, 3, n, 3), rotation).reshape_as(matrix)
+    return rotate_hessians(matrix, rotation)
 
 
 def rotation_consistency_loss(first, second, first_rotation, second_rotation,
                               loss_type="block_rmse", masses=None):
     """Compare two predictions in the second frame, retaining both gradients."""
-    relative = second_rotation @ first_rotation.T
+    if first_rotation.is_cuda:
+        relative = (second_rotation.double() @ first_rotation.double().T).to(first_rotation.dtype)
+    else:
+        relative = second_rotation @ first_rotation.T
     return hessian_error_loss(second - rotate_hessian(first, relative), loss_type, masses)
 
 

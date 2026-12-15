@@ -96,6 +96,8 @@ def fused_linear_silu_layers(model, *, backbone=False, compact=False, scaled=Fal
     originals = []
     try:
         for name, parent in model.named_modules():
+            if "readout_conditioner" in name.split("."):
+                continue
             if not isinstance(parent, torch.nn.Sequential):
                 continue
             if not name.startswith("head.") and not (backbone and name.startswith("base.model.")):

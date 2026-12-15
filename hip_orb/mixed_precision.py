@@ -221,6 +221,8 @@ def linear_precision(model, *, head=LinearPolicy(), backbone=LinearPolicy(), inc
                     if isinstance(a, torch.nn.Linear) and isinstance(b, torch.nn.SiLU):
                         followed_by_silu[id(a)] = b
         for name, module in model.named_modules():
+            if "readout_conditioner" in name.split("."):
+                continue
             if not isinstance(module, torch.nn.Linear):
                 continue
             region = (

@@ -333,6 +333,8 @@ def predict_hvp(
         nodes_cur = n_in + layer._node_mlp(torch.cat((n_in, recv, sent), dim=-1))
         del sent, recv
 
+    from hip_orb.model import use_ieee_readout
+
     nodes_final = nodes_cur
 
     # 4. Readout conditioning (with optional charge_clamp for legacy extensive heads)
@@ -385,12 +387,21 @@ def predict_hvp(
 
         f_ij = head.pair_residual(head.pair_adapter(inp_ij))
         f_ji = head.pair_residual(head.pair_adapter(inp_ji))
-        if pair_scale is not None:
-            f_ij = f_ij * (1.0 + pair_scale) + pair_shift
-            f_ji = f_ji * (1.0 + pair_scale) + pair_shift
+        if pair_scale is not None and use_ieee_readout(head, f_ij):
+            from hip_orb.affine_readout import affine_readout
 
-        b_ij = head.edge_head(f_ij).reshape(-1, 3, 3)
-        b_ji = head.edge_head(f_ji).reshape(-1, 3, 3)
+            owners = ci.new_zeros(m)
+            def project(features):
+                return affine_readout(features, ps, psh, owners, head.edge_head.weight,
+                                      head.edge_head.bias).reshape(-1, 3, 3)
+
+            b_ij, b_ji = project(f_ij), project(f_ji)
+        else:
+            if pair_scale is not None:
+                f_ij = f_ij * (1.0 + pair_scale) + pair_shift
+                f_ji = f_ji * (1.0 + pair_scale) + pair_shift
+            b_ij = head.edge_head(f_ij).reshape(-1, 3, 3)
+            b_ji = head.edge_head(f_ji).reshape(-1, 3, 3)
         blk = 0.5 * (b_ij + b_ji.transpose(-1, -2))
         if getattr(head, "readout_envelope", False):
             env_c = head.cutoff if head.cutoff is not None else head.radial_cutoff

@@ -73,8 +73,7 @@ def training_step(model, optimizer, batch, device="cuda", *, host_sizes=True, lo
         n = batch["coords"].shape[1]
         r = rotation.to(device, non_blocking=True)
         target = unpack_hessian(upper, n)
-        target = torch.einsum("ab,kibjd,cd->kiajc", r, target.reshape(-1, n, 3, n, 3), r)
-        target = target.reshape(-1, 3 * n, 3 * n)
+        target = rotate_hessian(target, r)
     # The head includes analytical fixed-charge Coulomb curvature exactly once.
     with torch.profiler.record_function("hip_hessian_head_coulomb_loss"):
         predicted = (model.head(feature, as_tensor=True) if getattr(model.head, "_tensor_training", False)

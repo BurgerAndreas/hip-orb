@@ -382,7 +382,13 @@ As shown in usage snippets above, we support 3 floating point precision types: `
 
 The default value of `"float32-high"` is recommended for maximal acceleration when using A100 / H100 Nvidia GPUs. However, we have observed some performance loss for high-precision calculations involving second and third order properties of the PES. In these cases, we recommend `"float32-highest"`. 
 
-In stark contrast to other universal forcefields, we have not found any benefit to using `"float64"`.
+HIP-Orb evaluates the charge and spin conditioner with FP64 linear products on CUDA during training and inference. This small network produces scales and offsets shared by all atom pairs. It returns the parameter dtype and leaves Orb's global precision setting unchanged. The fused affine readout uses IEEE FP32 products and stores FP32 activations by default.
+
+For conditioned linear pair readouts with structural ASR, CUDA FP32 execution with TF32 enabled uses the fused IEEE kernel when Triton is available. The pair adapter and backbone retain the selected precision for throughput. For the closest agreement between streamed HVPs and dense Hessians, use `float32-highest`.
+
+Training rotations use the FP32 block kernel for fixed rotations on contiguous CUDA FP32 Hessians, including the adjoint during backpropagation. CUDA FP32 validation runs the vibrational projection and eigendecomposition in FP64 to keep reported spectra independent of TF32.
+
+Existing state dictionaries load unchanged. Older checkpoints can produce different spectra after this change. Re-evaluate baselines with the same code and matmul setting before comparing models. Other layers still use the configured precision.
 
 ### Graph construction
 

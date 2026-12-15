@@ -48,7 +48,26 @@ def _rotate(H, R, OUT, N: tl.constexpr, COUNT, BLOCK: tl.constexpr):
     tl.store(OUT + base + 6 * N + 2, z0 * r20 + z1 * r21 + z2 * r22, index < COUNT)
 
 
+class _Rotate(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hessians, rotation):
+        ctx.save_for_backward(rotation)
+        return _rotate_blocks(hessians, rotation)
+
+    @staticmethod
+    def backward(ctx, grad):
+        # Adjoint of H -> R H R^T for a fixed augmentation matrix.
+        (rotation,) = ctx.saved_tensors
+        return rotate_blocks(grad.contiguous(), rotation.T.contiguous()), None
+
+
 def rotate_blocks(hessians, rotation):
+    if torch.is_grad_enabled() and hessians.requires_grad:
+        return _Rotate.apply(hessians, rotation)
+    return _rotate_blocks(hessians, rotation)
+
+
+def _rotate_blocks(hessians, rotation):
     out = torch.empty_like(hessians)
     n = hessians.shape[-1] // 3
     count = hessians.numel() // 9

@@ -108,7 +108,6 @@ def validate(model, loader, device, report_samples=32, *, accelerated=True):
                 rotation_errors = (torch.stack(rotated_predictions) -
                                    rotate_hessians(predictions, rotation)).square().mean((-2, -1)).sqrt().tolist()
             else:
-                transform = torch.kron(torch.eye(len(molecules[0]), device=device), rotation.contiguous())
                 rows = []
                 rotation_errors = []
                 for i, atoms in enumerate(molecules):
@@ -116,7 +115,7 @@ def validate(model, loader, device, report_samples=32, *, accelerated=True):
                     masses = torch.as_tensor(atoms.get_masses(), device=device, dtype=target.dtype)
                     rows.append(hessian_metrics(predicted[i], target[i], positions, masses))
                     rotation_errors.append(float((rotated_predictions[i] -
-                        transform @ predicted[i] @ transform.T).square().mean().sqrt()))
+                        rotate_hessians(predicted[i], rotation)).square().mean().sqrt()))
             batch_sizes.append(len(molecules))
             for i, row in enumerate(rows):
                 row["rotation_rmse"] = rotation_errors[i]

@@ -12,8 +12,9 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
     (513, 256, 9, False, True), (513, 257, 1024, True, True),
     (17, 512, 9, False, False), (513, 512, 9, False, True),
 ])
+@pytest.mark.parametrize("precision", ["highest", "high"])
 @pytest.mark.parametrize("gradient_scale", [1.0, 1e-12])
-def test_affine_readout_matches_values_and_all_gradients(rows, width, outputs, silu, bias, gradient_scale):
+def test_affine_readout_matches_values_and_all_gradients(rows, width, outputs, silu, bias, gradient_scale, precision):
     from hip_orb.affine_readout import affine_readout
 
     torch.manual_seed(129)
@@ -30,10 +31,12 @@ def test_affine_readout_matches_values_and_all_gradients(rows, width, outputs, s
         expected = F.linear(x * (1 + scale[owners]) + shift[owners], w, b)
         if silu:
             expected = F.silu(expected)
+        torch.set_float32_matmul_precision(precision)
         actual = affine_readout(x, scale, shift, owners, w, b, silu=silu)
         torch.testing.assert_close(actual, expected, atol=4e-5, rtol=2e-4)
         g = torch.randn_like(actual) * gradient_scale
         aa = torch.autograd.grad(actual, params, g)
+        torch.set_float32_matmul_precision("highest")
         bb = torch.autograd.grad(expected, params, g)
         for a, b in zip(aa, bb, strict=True):
             torch.testing.assert_close(a, b, atol=2e-4 * gradient_scale, rtol=5e-4)

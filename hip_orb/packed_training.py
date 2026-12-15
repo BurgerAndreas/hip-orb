@@ -9,6 +9,7 @@ import torch
 from torch.nn import functional as F
 
 from hip_orb.block_layout import layout
+from hip_orb.metrics import rotate_hessians
 from hip_orb.graphs import canonical_message_graph, refresh_message_vectors
 
 
@@ -283,7 +284,7 @@ def packed_update(model, optimizer, batch, device="cuda", seed=7, loss_type="blo
             h_loss = compact_loss(blocks, diagonal, upper, r, indices, loss_type, masses)
         else:
             target = upper[indices["upper_ids"]].reshape(-1, 3, 3)
-            target = r @ target @ r.T
+            target = rotate_hessians(target, r)
             blocks = packed_blocks(model, feature, indices, batch["sizes"])
             h_loss = packed_loss(blocks, target, indices, loss_type, masses)
         terms = {"h_loss": float(h_loss.detach())}
@@ -307,7 +308,8 @@ def packed_update(model, optimizer, batch, device="cuda", seed=7, loss_type="blo
                 terms["e_loss"] = float(e_loss.detach())
             if forces_loss_weight > 0:
                 pred_forces = base_out[model.base.grad_forces_name]
-                target_forces = batch["forces"].to(device=device, dtype=pred_forces.dtype, non_blocking=True) @ r.T
+                forces = batch["forces"].to(device=device, dtype=torch.float64, non_blocking=True)
+                target_forces = (forces @ r.double().T).to(pred_forces.dtype)
                 if base_loss_mode == "orbmol_native":
                     from orb_models.forcefield.models.loss import forces_loss_function
                     norm = model.base.grad_forces_normalizer
@@ -500,7 +502,7 @@ def compact_indices(values, device):
 def compact_loss(blocks, diagonal, upper, rotation, indices, loss_type="block_rmse", masses=None):
     """Weight symmetric off-diagonal blocks twice and diagonal blocks once."""
     def terms(prediction, ids, weights, mass_weights=None):
-        target = rotation @ upper[ids] @ rotation.T
+        target = rotate_hessians(upper[ids], rotation)
         error = prediction - target
         if loss_type in ("block_rmse", "mass_weighted_block_rmse"):
             values = torch.linalg.vector_norm(error, dim=(1, 2)) / 3
