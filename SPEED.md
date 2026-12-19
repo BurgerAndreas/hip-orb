@@ -500,7 +500,7 @@ The deployment record stores every preceding runtime path for rollback.
 
 Local evidence: `cluster_runs/hip_training_speed_round2_20261021/summary.json`.
 Full reports include matched batches, validation metrics, restart checks, capacity checks, and training audits.
-Selected runtime: `/lustre/fs1/portfolios/nvr/projects/nvr_qualg_lmbm/users/anburger/hip-uma/hf_release_tools/training_speed_round2_20261021/runtime_r2_v4`.
+Selected runtime: `$HIP_CLUSTER_ROOT/hip-uma/hf_release_tools/training_speed_round2_20261021/runtime_r2_v4`.
 
 ## Third H100 speed update: 21 October 2026
 
@@ -613,7 +613,7 @@ Current allocations retain their loaded runtime.
 No production job is cancelled.
 The deployment record keeps each preceding runtime path for rollback.
 
-Selected runtime: `/lustre/fs1/portfolios/nvr/projects/nvr_qualg_lmbm/users/anburger/hip-uma/hf_release_tools/training_speed_round3_20261021/runtime_r3_v2`.
+Selected runtime: `$HIP_CLUSTER_ROOT/hip-uma/hf_release_tools/training_speed_round3_20261021/runtime_r3_v2`.
 Local evidence: `cluster_runs/hip_training_speed_round3_20261021/summary.json`.
 
 ## Cleanup after the third H100 update

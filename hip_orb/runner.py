@@ -19,7 +19,7 @@ from hip_orb.data import OrbMolDataset, make_loader, unpack_hessian
 from hip_orb.execution import EXECUTION_MODES, configure_execution
 from hip_orb.graphs import canonical_message_graph, refresh_message_vectors
 from hip_orb.losses import LOSS_TYPES
-from hip_orb.metrics import batched_hessian_metrics, hessian_metrics, rotate_hessians
+from hip_orb.metrics import DEFAULT_HESSIAN_METRIC, batched_hessian_metrics, hessian_metrics, rotate_hessians
 from hip_orb.model import HIPOrb
 from hip_orb.packed_training import collate_packed_compact, packed_update
 from hip_orb.preparation import prepare_batch
@@ -195,6 +195,8 @@ def main():
     parser.add_argument("--report-samples", type=int, default=32,
                         help="Maximum per-molecule examples retained in the validation report")
     parser.add_argument("--validation-sampling", choices=("shard", "uniform"), default="shard")
+    parser.add_argument("--selection-metric", default=DEFAULT_HESSIAN_METRIC,
+                        help="Primary validation metric used for best-checkpoint selection (default: vibrational_relative_frobenius)")
     parser.add_argument("--hidden", type=int, default=128)
     parser.add_argument("--hessian-cutoff", type=float)
     parser.add_argument("--radial-features", choices=("log", "bessel", "log_gaussian"), default="log")
@@ -508,6 +510,7 @@ def main():
     skipped_updates = 0
     global_step = 0
     previous_elapsed, last_validation_elapsed = 0.0, 0.0
+    best_validation_metric = float("inf")
     resume_epoch, epoch_batches = 0, 0
     history, validation_history, training_batch_sizes = [], [], []
     execution_history = []
@@ -547,6 +550,7 @@ def main():
         global_step = saved.get("global_step", 0)
         previous_elapsed = saved.get("training_elapsed_s", 0.0)
         last_validation_elapsed = saved.get("last_validation_elapsed_s", 0.0)
+        best_validation_metric = float(saved.get("best_validation_metric", float("inf")))
         resume_epoch = saved.get("epoch", 0)
         epoch_batches = saved.get("epoch_batches", 0)
         history = saved.get("train_loss", saved.get(loss_key, []))
@@ -605,6 +609,8 @@ def main():
                       "lr_schedule_config": schedule_config,
                       "training_elapsed_s": elapsed(),
                       "last_validation_elapsed_s": last_validation_elapsed,
+                      "selection_metric": args.selection_metric,
+                      "best_validation_metric": best_validation_metric,
                       "epoch": current_epoch, "epoch_batches": epoch_batches,
                       "loss_type": args.loss_type, "loss_scale": args.loss_scale, "mass_weighting": mass_weighting,
                       "train_loss": history, loss_key: history,
@@ -722,13 +728,22 @@ def main():
                     last_validation_elapsed = now
                     save_checkpoint()
                     final = validate(model, validation_loader, args.device, args.report_samples)
+                    cur_sel = final["validation"].get(args.selection_metric)
+                    is_best = (cur_sel is not None and math.isfinite(cur_sel) and cur_sel < best_validation_metric)
+                    if is_best:
+                        best_validation_metric = float(cur_sel)
                     validation_history.append({"global_step": global_step,
                                                "elapsed_s": now,
                                                "validation_samples": final["validation_samples"],
                                                **final["validation"]})
-                    print(json.dumps({"global_step": global_step, "validation": final["validation"]}), flush=True)
+                    print(json.dumps({"global_step": global_step, "selection_metric": args.selection_metric,
+                                      "validation": final["validation"]}), flush=True)
                     model.train()
                     save_checkpoint()
+                    if is_best:
+                        tmp_best = args.output / "head_best.tmp.pt"
+                        tmp_best.write_bytes((args.output / "head.pt").read_bytes())
+                        tmp_best.replace(args.output / "head_best.pt")
                 if limit_reached():
                     break
             if samples:
@@ -760,6 +775,8 @@ def main():
                   "validation_batch_size": validation_common["batch_size"],
                   "validation_sample_limit": args.validation_samples,
                   "validation_sampling": args.validation_sampling,
+                  "primary_metric": args.selection_metric,
+                  "best_validation_metric": (best_validation_metric if math.isfinite(best_validation_metric) else None),
                   "max_duration_seconds": args.max_duration_seconds,
                   "max_steps": args.max_steps, "validation_every": args.validation_every,
                   "lr_schedule_config": schedule_config,

@@ -2,6 +2,8 @@
 
 import torch
 
+DEFAULT_HESSIAN_METRIC = "vibrational_relative_frobenius"
+
 
 def vibrational_basis(positions, masses):
     """Remove mass-weighted translation and rotation by an SVD rank test."""
@@ -42,7 +44,12 @@ def hessian_metrics(predicted, target, positions, masses):
     pe, pv = torch.linalg.eigh(p)
     te, tv = torch.linalg.eigh(t)
     k = min(3, len(te))
+    rel_frob = float(
+        (p - t).square().sum().sqrt() / t.square().sum().sqrt().clamp_min(1e-12)
+    )
     output.update(
+        vibrational_relative_frobenius=rel_frob,
+        relative_frobenius=rel_frob,
         vibrational_mae=float((p - t).abs().mean()),
         eigenvalue_mae=float((pe - te).abs().mean()),
         first_mode_abs_cosine=float((pv[:, 0] @ tv[:, 0]).abs()),
@@ -110,10 +117,12 @@ def batched_hessian_metrics(predicted, target, positions, masses):
         cross = torch.stack([a[:, :k].T @ b[:, :k]
                              for a, b in zip(pv, tv, strict=True)])
         overlap = cross.square().sum((-2, -1)) / k
-        metrics = torch.stack(((p - t).abs().mean((-2, -1)),
+        rel_frob = (p - t).square().sum((-2, -1)).sqrt() / t.square().sum((-2, -1)).sqrt().clamp_min(1e-12)
+        metrics = torch.stack((rel_frob, rel_frob, (p - t).abs().mean((-2, -1)),
                                (pe - te).abs().mean(-1), cosine.abs(), cosine.square(),
                                overlap, (pe < -1e-6).sum(-1), (te < -1e-6).sum(-1)), -1)
-        keys = ('vibrational_mae', 'eigenvalue_mae', 'first_mode_abs_cosine',
+        keys = ('vibrational_relative_frobenius', 'relative_frobenius', 'vibrational_mae',
+                'eigenvalue_mae', 'first_mode_abs_cosine',
                 'first_mode_overlap', 'low_subspace_overlap',
                 'negative_modes_predicted', 'negative_modes_target')
         for i, values in zip(ids, metrics.cpu().tolist(), strict=True):

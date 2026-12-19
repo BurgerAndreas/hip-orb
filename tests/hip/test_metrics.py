@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from hip_orb.metrics import hessian_metrics, vibrational_basis
+from hip_orb.metrics import DEFAULT_HESSIAN_METRIC, hessian_metrics, vibrational_basis
 
 
 def test_mode_cosine_uses_mass_weighted_projected_modes():
@@ -70,5 +70,8 @@ def test_linear_and_nonlinear_vibrational_rank():
     assert vibrational_basis(bent, masses).shape == (9, 3)
     h = torch.eye(9)
     metrics = hessian_metrics(h, h, bent, masses)
+    assert DEFAULT_HESSIAN_METRIC == "vibrational_relative_frobenius"
     assert metrics["mae"] == 0
+    assert metrics["vibrational_relative_frobenius"] == 0
+    assert metrics["relative_frobenius"] == 0
     assert abs(metrics["low_subspace_overlap"] - 1) < 1e-5

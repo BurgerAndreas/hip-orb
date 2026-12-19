@@ -115,13 +115,13 @@ def packed_graph(batch, adapter, device):
         graph = adapter.from_ase_atoms_list([atoms], device=device)
         graph._hip_known_molecular = True
         return refresh_message_vectors(canonical_message_graph(graph))
-    positions = batch["rotated_coords"].to(device=device, dtype=torch.float32)
-    sizes = cpu_sizes.to(device)
+    positions = batch["rotated_coords"].to(device=device, dtype=torch.float32, non_blocking=True)
+    sizes = cpu_sizes.to(device=device, non_blocking=True)
     owners = torch.arange(b, device=device).repeat_interleave(sizes, output_size=total)
     cells = torch.zeros(b, 3, 3, device=device)
     pbc = torch.zeros(b, 3, dtype=torch.bool, device=device)
-    pointers = F.pad(cpu_sizes.cumsum(0).int(), (1, 0)).to(device)
-    radius = float(torch.tensor([adapter.radius]).item())
+    pointers = F.pad(cpu_sizes.cumsum(0).int(), (1, 0)).to(device=device, non_blocking=True)
+    radius = float(adapter.radius)
     matrix, counts, shifts = gf._compute_neighbor_list_with_fallback(
         positions=positions.contiguous(),
         cell=cells,
@@ -166,8 +166,8 @@ def packed_graph(batch, adapter, device):
         system_features={
             "cell": cells,
             "pbc": pbc,
-            "total_charge": batch["charge"].to(device=device, dtype=torch.float32),
-            "spin_multiplicity": batch["spin"].to(device=device, dtype=torch.float32),
+            "total_charge": batch["charge"].to(device=device, dtype=torch.float32, non_blocking=True),
+            "spin_multiplicity": batch["spin"].to(device=device, dtype=torch.float32, non_blocking=True),
         },
         node_targets={},
         edge_targets={},
@@ -467,8 +467,7 @@ def _device_indices(values, device):
     }
 
 
-@lru_cache(maxsize=8)
-def compact_indices(values, device):
+def build_compact_indices(values, device):
     """Index independent pair blocks and diagonal blocks without dense matrices."""
     sizes = torch.tensor(values, device=device, dtype=torch.long)
     owners = torch.arange(len(values), device=device)
@@ -493,10 +492,40 @@ def compact_indices(values, device):
     lo, hi = torch.minimum(row, col), torch.maximum(row, col)
     d = 3 * sizes[node_owner, None, None]
     diag_upper = upper_offsets[node_owner, None, None] + lo * d - lo * (lo - 1) // 2 + hi - lo
-    return {"i": a + offsets[pair_owner], "j": b + offsets[pair_owner], "node_owner": node_owner,
-            "pair_upper": pair_upper, "diag_upper": diag_upper,
-            "pair_weight": 2.0 / (len(values) * n.float().square()),
-            "diag_weight": 1.0 / (len(values) * sizes[node_owner].float().square())}
+    return {
+        "i": a + offsets[pair_owner],
+        "j": b + offsets[pair_owner],
+        "node_owner": node_owner,
+        "pair_upper": pair_upper,
+        "diag_upper": diag_upper,
+        "pair_weight": 2.0 / (len(values) * n.float().square()),
+        "diag_weight": 1.0 / (len(values) * sizes[node_owner].float().square()),
+        "sizes_gpu": sizes,
+    }
+
+
+@lru_cache(maxsize=32)
+def compact_indices(values, device):
+    return build_compact_indices(values, device)
+
+
+class PreppedPackedCollator:
+    """DataLoader worker collator that rotates coordinates and builds compact indices off the GPU thread."""
+
+    def __init__(self, seed: int = 7):
+        self.seed = int(seed)
+        self._counter = 0
+
+    def __call__(self, samples):
+        self._counter += 1
+        batch = collate_packed(samples, indices=False)
+        worker_info = torch.utils.data.get_worker_info()
+        wid = worker_info.id if worker_info is not None else 0
+        rot_seed = self.seed * 10_000_000 + wid * 1_000_003 + self._counter
+        batch = prepare_packed(batch, seed=rot_seed)
+        sizes_tuple = tuple(int(x) for x in batch["sizes"].tolist())
+        batch["compact_indices"] = build_compact_indices(sizes_tuple, "cpu")
+        return batch
 
 
 def compact_loss(blocks, diagonal, upper, rotation, indices, loss_type="block_rmse", masses=None):

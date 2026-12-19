@@ -40,6 +40,40 @@ def _forward(X, S, T, OWNER, W, B, Y, PRE, M,
 
 
 @triton.jit
+def _pair_dw(X, S, T, OWNER, G, PART, M, K: tl.constexpr,
+             XS: tl.constexpr, SS: tl.constexpr, TS: tl.constexpr,
+             WIDTH: tl.constexpr):
+    # One 3x3 output per directed pair. Bound the serial reduction length
+    # independently of molecule size and avoid storing conditioned features.
+    chunk = tl.program_id(0)
+    c = tl.program_id(1) * WIDTH + tl.arange(0, WIDTH)
+    n = tl.arange(0, 16)
+    total = tl.full((16, WIDTH), 0, tl.float32)
+    for j in range(4):
+        r = chunk * 128 + j * 32 + tl.arange(0, 32)
+        owner = tl.load(OWNER + r, r < M, 0)
+        valid = (r[:, None] < M) & (c[None, :] < K)
+        x = tl.load(X + r[:, None] * XS + c[None, :], valid, 0.)
+        s = tl.load(S + owner[:, None] * SS + c[None, :], valid, 0.)
+        t = tl.load(T + owner[:, None] * TS + c[None, :], valid, 0.)
+        g = tl.load(G + r[None, :] * 9 + n[:, None],
+                    (r[None, :] < M) & (n[:, None] < 9), 0.)
+        total += tl.dot(g, x * (1.0 + s) + t, input_precision="ieee")
+    tl.store(PART + (chunk * 9 + n[:, None]) * K + c[None, :], total,
+             (n[:, None] < 9) & (c[None, :] < K))
+
+
+def _pair_weight_grad(x, scale, shift, owners, dz):
+    chunks = triton.cdiv(len(x), 128)
+    k = x.shape[1]
+    part = x.new_empty((chunks, 9, k))
+    _pair_dw[(chunks, triton.cdiv(k, 64))](
+        x, scale, shift, owners, dz, part, len(x), k, x.stride(0),
+        scale.stride(0), shift.stride(0), 64, enable_fp_fusion=False)
+    return part.sum(0, dtype=torch.float64).float()
+
+
+@triton.jit
 def _condition(X, S, T, OWNER, A, M, K: tl.constexpr,
                XS: tl.constexpr, SS: tl.constexpr, TS: tl.constexpr,
                BLOCK: tl.constexpr):
@@ -124,10 +158,11 @@ class _AffineReadout(torch.autograd.Function):
         n = len(weight)
         y = x.new_empty((m, n))
         pre = x.new_empty((m, n), dtype=torch.float16 if compact else x.dtype) if silu else None
-        _forward[(triton.cdiv(m, 32), triton.cdiv(n, 32))](
+        bn = 16 if n == 9 else 32
+        _forward[(triton.cdiv(m, 32), triton.cdiv(n, bn))](
             x, scale, shift, owners, weight, bias, y, pre, m, k, n,
             x.stride(0), scale.stride(0), shift.stride(0), bias is not None,
-            silu, compact, 32, 32, 32, enable_fp_fusion=False)
+            silu, compact, 32, bn, 32, enable_fp_fusion=False)
         ctx.save_for_backward(x, scale, shift, owners, weight, bias, pre)
         ctx.silu = silu
         return y
@@ -159,7 +194,9 @@ class _AffineReadout(torch.autograd.Function):
         elif need_b:
             db = dz.sum(0)
         dw = None
-        if need_w:
+        if need_w and len(weight) == 9:
+            dw = _pair_weight_grad(x, scale, shift, owners, dz)
+        elif need_w:
             conditioned = torch.empty_like(x, memory_format=torch.contiguous_format)
             _condition[(triton.cdiv(x.numel(), 1024),)](
                 x, scale, shift, owners, conditioned, len(x), x.shape[1],

@@ -56,10 +56,10 @@
   "input_structures": [
     {
       "structure_id": "1AON:10000:403d2a0651b650a3",
-      "path": "/scratch/aburger/hip-neighbor-search-20261117/results-large/inputs/1AON-10000-403d2a0651b6.npz",
+      "path": "$HIP_CLUSTER_ROOT/hip-neighbor-search-20261117/results-large/inputs/1AON-10000-403d2a0651b6.npz",
       "natoms": 10000,
       "geometry_sha256": "403d2a0651b650a38034f6a5b106fc8e895566812d5bb229a403329815fa4f50",
-      "source": "/scratch/aburger/hip-neighbor-search-20261117/inputs/1AON.pdb",
+      "source": "$HIP_CLUSTER_ROOT/hip-neighbor-search-20261117/inputs/1AON.pdb",
       "source_sha256": "5cddcf0ebe222238073f73f4fcc0f579a090389f9c3d152399b4e41ca4a0ed3e",
       "source_url": "https://files.rcsb.org/download/1AON.pdb",
       "geometry_kind": "prefix",
@@ -67,10 +67,10 @@
     },
     {
       "structure_id": "1AON:30000:03edc93031ed2b46",
-      "path": "/scratch/aburger/hip-neighbor-search-20261117/results-large/inputs/1AON-30000-03edc93031ed.npz",
+      "path": "$HIP_CLUSTER_ROOT/hip-neighbor-search-20261117/results-large/inputs/1AON-30000-03edc93031ed.npz",
       "natoms": 30000,
       "geometry_sha256": "03edc93031ed2b464bbe02819aa7998ca868b3559d5cb996bf3393f2bed3bf0e",
-      "source": "/scratch/aburger/hip-neighbor-search-20261117/inputs/1AON.pdb",
+      "source": "$HIP_CLUSTER_ROOT/hip-neighbor-search-20261117/inputs/1AON.pdb",
       "source_sha256": "5cddcf0ebe222238073f73f4fcc0f579a090389f9c3d152399b4e41ca4a0ed3e",
       "source_url": "https://files.rcsb.org/download/1AON.pdb",
       "geometry_kind": "prefix",
@@ -78,10 +78,10 @@
     },
     {
       "structure_id": "1AON:100000:190ec5786a6a634d",
-      "path": "/scratch/aburger/hip-neighbor-search-20261117/results-large/inputs/1AON-100000-190ec5786a6a.npz",
+      "path": "$HIP_CLUSTER_ROOT/hip-neighbor-search-20261117/results-large/inputs/1AON-100000-190ec5786a6a.npz",
       "natoms": 100000,
       "geometry_sha256": "190ec5786a6a634d20a3499e6f9cb8fdcaa2d58ac17befcde742c542eca41b16",
-      "source": "/scratch/aburger/hip-neighbor-search-20261117/inputs/1AON.pdb",
+      "source": "$HIP_CLUSTER_ROOT/hip-neighbor-search-20261117/inputs/1AON.pdb",
       "source_sha256": "5cddcf0ebe222238073f73f4fcc0f579a090389f9c3d152399b4e41ca4a0ed3e",
       "source_url": "https://files.rcsb.org/download/1AON.pdb",
       "geometry_kind": "translated-copy scaling proxy",

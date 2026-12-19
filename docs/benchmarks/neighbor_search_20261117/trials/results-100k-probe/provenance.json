@@ -56,10 +56,10 @@
   "input_structures": [
     {
       "structure_id": "1AON:100000:190ec5786a6a634d",
-      "path": "/scratch/aburger/hip-neighbor-search-20261117/results-100k-probe/inputs/1AON-100000-190ec5786a6a.npz",
+      "path": "$HIP_CLUSTER_ROOT/hip-neighbor-search-20261117/results-100k-probe/inputs/1AON-100000-190ec5786a6a.npz",
       "natoms": 100000,
       "geometry_sha256": "190ec5786a6a634d20a3499e6f9cb8fdcaa2d58ac17befcde742c542eca41b16",
-      "source": "/scratch/aburger/hip-neighbor-search-20261117/inputs/1AON.pdb",
+      "source": "$HIP_CLUSTER_ROOT/hip-neighbor-search-20261117/inputs/1AON.pdb",
       "source_sha256": "5cddcf0ebe222238073f73f4fcc0f579a090389f9c3d152399b4e41ca4a0ed3e",
       "source_url": "https://files.rcsb.org/download/1AON.pdb",
       "geometry_kind": "translated-copy scaling proxy",
