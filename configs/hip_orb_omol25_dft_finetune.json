@@ -1,0 +1,12 @@
+{
+  "clean_teacher_eckart": true,
+  "steps": 3500,
+  "lr": 2.5e-05,
+  "replay_weight": 0.12,
+  "replay_every": 2,
+  "eig_weight": 1.35,
+  "grad_clip": 5.0,
+  "selection_metric": "relative_frobenius",
+  "val_every": 500,
+  "seed": 474
+}
