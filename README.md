@@ -4,12 +4,12 @@ Computing molecular Hessians from foundation interatomic potentials by automatic
 
 ## Checkpoints and Datasets
 
-### Checkpoints ([`andreasburger/hip`](https://huggingface.co/andreasburger/hip/tree/main/hip-orb/omol25))
+### Checkpoints ([`andreasburger/HIP-OrbMol-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-OrbMol-OMol25/tree/main/checkpoints))
 
-| Model | Intended use | Training | Hugging Face path | SHA-256 |
+| Model | Intended use | Training | Hugging Face dataset path | SHA-256 |
 |---|---|---|---|---|
-| **HIP-Orb-DFT** *(Default)* | General chemistry, frequencies, and DFT-grade curvature | OMol25 autograd distillation, then ωB97M-D4/def2-TZVPD fine-tuning | `hip-orb/omol25/hip-orb-dft/head.pt` | `0f9d0dd009ca11360eec933e3f9b50d9a5a5d004ce013dc4e411f870745f3cf5` |
-| **HIP-Orb** | Fast surrogate matching OrbMol-v2 autograd Hessians | OMol25 autograd distillation | `hip-orb/omol25/hip-orb/head.pt` | `26be0ebf4d212dac0132a03c3786ea40e78079a2cef1e634ee6669ea8d00a0d4` |
+| **HIP-Orb-DFT** *(Default)* | General chemistry, frequencies, and DFT-grade curvature | OMol25 autograd distillation, then ωB97M-D4/def2-TZVPD fine-tuning | `checkpoints/hip-orb-dft/head.pt` | `0f9d0dd009ca11360eec933e3f9b50d9a5a5d004ce013dc4e411f870745f3cf5` |
+| **HIP-Orb** | Fast surrogate matching OrbMol-v2 autograd Hessians | OMol25 autograd distillation | `checkpoints/hip-orb/head.pt` | `26be0ebf4d212dac0132a03c3786ea40e78079a2cef1e634ee6669ea8d00a0d4` |
 
 ### Datasets on Hugging Face
 
@@ -25,7 +25,7 @@ Computing molecular Hessians from foundation interatomic potentials by automatic
 pip install -e ".[hip]" huggingface_hub
 ```
 
-OrbMol-v2 backbone weights download automatically on first use, or you can pass `orb_weights_path="/path/to/orbmol-v2.ckpt"`.
+OrbMol-v2 backbone weights download automatically on first use, or you can pass `orb_weights_path="/path/to/orbmol-v2.ckpt"`. Downloading the HIP head from [`andreasburger/HIP-OrbMol-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-OrbMol-OMol25) requires dataset access and `hf auth login`.
 
 ## Usage Examples
 
@@ -37,8 +37,9 @@ from huggingface_hub import hf_hub_download
 from hip_orb.inference import HIPOrbPredictor, vibrational_frequencies_cm1
 
 ckpt = hf_hub_download(
-    repo_id="andreasburger/hip",
-    filename="hip-orb/omol25/hip-orb-dft/head.pt",
+    repo_id="andreasburger/HIP-OrbMol-OMol25",
+    filename="checkpoints/hip-orb-dft/head.pt",
+    repo_type="dataset",
 )
 predictor = HIPOrbPredictor(ckpt, device="cuda")
 
