@@ -33,6 +33,7 @@ from hip_orb.graphs import canonical_message_graph, refresh_message_vectors
 from hip_orb.packed_eq_training import (
     EMAHead,
     _CachedDFTStructure,
+    _load_subset_uids,
     _vib_basis_np,
     compare_pred_to_cached_dft,
     equivariant_packed_loss,
@@ -97,6 +98,7 @@ class _DFTTrainSample:
         spin: int,
         h_dft: np.ndarray,
         f_orb: np.ndarray,
+        e_orb_inter: float = 0.0,
     ):
         self.omol_index = int(omol_index)
         self.z = np.asarray(z, dtype=np.int64)
@@ -105,6 +107,7 @@ class _DFTTrainSample:
         self.spin = int(spin)
         self.natoms = len(self.z)
         self.f_orb = np.asarray(f_orb, dtype=np.float64)  # (N, 3)
+        self.e_orb_inter = float(e_orb_inter)
 
         basis, sm3 = _vib_basis_np(self.z, self.pos)
         hs = 0.5 * (h_dft.astype(np.float64) + h_dft.astype(np.float64).T)
@@ -137,8 +140,9 @@ def load_dft_train_samples(
         raise ValueError(f"DFT train/val overlap detected ({len(overlap)} IDs)!")
 
     n_total = len(raw["natoms"])
-    # Compute conservative OrbMol-v2 forces in batches of 16 molecules once at startup
+    # Compute conservative OrbMol-v2 forces & interaction energies in batches of 16 molecules once at startup
     forces_list: list[np.ndarray] = []
+    e_inter_list: list[float] = []
     batch_atoms: list[Atoms] = []
     batch_ns: list[int] = []
 
@@ -151,9 +155,11 @@ def load_dft_train_samples(
         with torch.enable_grad():
             ef = model.base(g)
         f_all = ef[model.base.grad_forces_name].detach().double().cpu().numpy()
+        e_all = ef[model.base.energy_name].detach().double().cpu().reshape(-1).numpy()
         off = 0
-        for nb in batch_ns:
+        for mol_k, nb in enumerate(batch_ns):
             forces_list.append(f_all[off : off + nb].copy())
+            e_inter_list.append(float(e_all[mol_k]))
             off += nb
         batch_atoms.clear()
         batch_ns.clear()
@@ -183,7 +189,16 @@ def load_dft_train_samples(
         h_up = raw["hessian_upper"][c:e]
         h_full = unpack_hessian(torch.from_numpy(h_up), n).double().numpy()
         samples.append(
-            _DFTTrainSample(int(raw["omol_index"][i]), z, pos, q, s, h_full, forces_list[i])
+            _DFTTrainSample(
+                int(raw["omol_index"][i]),
+                z,
+                pos,
+                q,
+                s,
+                h_full,
+                forces_list[i],
+                e_inter_list[i],
+            )
         )
     print(
         f"[DFT Train] Loaded & decomposed {len(samples)} structures + Orb forces in {time.perf_counter()-t0:.1f}s",
@@ -391,6 +406,64 @@ def evaluate_dft_with_and_without_projection(
     return out
 
 
+def _dense_stage1_composite_single(
+    h_eval: torch.Tensor,
+    h_target: torch.Tensor,
+    pos_t: torch.Tensor,
+    z_t: torch.Tensor,
+    *,
+    step_seed: int,
+    charb_eps: float = 1e-3,
+    hvp_eps: float = 5e-4,
+    lambda_rot: float = 0.5,
+    lambda_hvp: float = 0.5,
+) -> torch.Tensor:
+    """Exact Stage-1 composite loss (mass-Charbonnier + 0.5 L1 + 12-mode HVP/torque) on one dense (3N, 3N) Hessian."""
+    from hip_orb.packed_eq_training import build_coherent_test_modes
+
+    n = int(pos_t.shape[0])
+    masses = atomic_mass_table(str(h_eval.device))[z_t.long()].to(dtype=h_eval.dtype)
+    inv_sqrt_m = masses.clamp_min(1.0).rsqrt()
+    err_blk = (h_eval - h_target).reshape(n, 3, n, 3).permute(0, 2, 1, 3)  # (n, n, 3, 3)
+
+    d_idx = torch.arange(n, device=h_eval.device)
+    err_diag = err_blk[d_idx, d_idx]  # (n, 3, 3)
+    i_idx, j_idx = torch.triu_indices(n, n, offset=1, device=h_eval.device)
+    err_pairs = err_blk[i_idx, j_idx]  # (P, 3, 3)
+
+    w_mass_diag = 0.5 + 6.0 * (inv_sqrt_m * inv_sqrt_m)
+    base_dw = w_mass_diag / float(n * n)
+    if i_idx.numel() > 0:
+        w_mass_pair = 0.5 + 6.0 * (inv_sqrt_m[i_idx] * inv_sqrt_m[j_idx])
+        base_pw = 2.0 * w_mass_pair / float(n * n)
+        w_sum = (base_dw.sum() + base_pw.sum()).clamp_min(1e-12)
+        pw = base_pw / w_sum
+    else:
+        w_sum = base_dw.sum().clamp_min(1e-12)
+        pw = base_dw.new_zeros((0,))
+    dw = base_dw / w_sum
+
+    eps2 = charb_eps * charb_eps
+    diag_charb = torch.sqrt(err_diag.square().mean(dim=(1, 2)) + eps2) - charb_eps
+    diag_l1 = err_diag.abs().mean(dim=(1, 2))
+    block_loss = ((diag_charb + 0.5 * diag_l1) * dw).sum()
+    if i_idx.numel() > 0:
+        pair_charb = torch.sqrt(err_pairs.square().mean(dim=(1, 2)) + eps2) - charb_eps
+        pair_l1 = err_pairs.abs().mean(dim=(1, 2))
+        block_loss = block_loss + ((pair_charb + 0.5 * pair_l1) * pw).sum()
+
+    node_owner = torch.zeros(n, device=h_eval.device, dtype=torch.long)
+    q_modes = build_coherent_test_modes(
+        pos_t.float(), masses.float(), node_owner, 1, step_seed=step_seed
+    ).to(dtype=h_eval.dtype)  # (n, 3, 12)
+    u_tilde = (inv_sqrt_m[:, None, None] * q_modes).reshape(3 * n, 12)
+    y = ((h_eval - h_target) @ u_tilde).reshape(n, 3, 12)
+    r_mw = inv_sqrt_m[:, None, None] * y
+    mode_sq = r_mw.square().sum(dim=(0, 1))  # (12,)
+    mode_charb = torch.sqrt(mode_sq + hvp_eps * hvp_eps) - hvp_eps
+    return block_loss + float(lambda_rot) * mode_charb[:3].mean() + float(lambda_hvp) * mode_charb[3:].mean()
+
+
 def dft_spectral_batch_loss(
     model: EquivariantHIPOrb,
     batch_samples: list[_DFTTrainSample],
@@ -400,6 +473,10 @@ def dft_spectral_batch_loss(
     projector: RigidProjection | None = None,
     train_through_projection: bool = False,
     eig_weight: float = 1.0,
+    dft_loss_mode: str = "spectral",
+    step_seed: int = 7,
+    energy_loss_weight: float = 0.0,
+    forces_loss_weight: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute exact differentiable Eckart MAE + eigvalsh MAE + low-8 subspace + soft-4 HVP + force-torque loss."""
     m_cnt = len(batch_samples)
@@ -421,8 +498,11 @@ def dft_spectral_batch_loss(
     }
 
     graph = packed_graph(packed_batch, model.adapter, device)
+    train_base = bool(getattr(model, "_train_base", False))
+    need_ef = train_base and (energy_loss_weight > 0 or forces_loss_weight > 0)
+    base_out = model.base(graph) if need_ef else None
     ix = compact_indices(tuple(sizes), str(device))
-    feat = model.features(graph, sizes=sizes_t)
+    feat = model.features(graph, sizes=sizes_t, base_out=base_out)
     feat.packed_layout = ix
     pair_blocks, diag_blocks = model.head._batched_forward(feat, as_tensor="pair-blocks")
 
@@ -434,13 +514,15 @@ def dft_spectral_batch_loss(
     relfrob_terms: list[torch.Tensor] = []
     low8_terms: list[torch.Tensor] = []
     rayleigh_terms: list[torch.Tensor] = []
+    block_rmse_terms: list[torch.Tensor] = []
+    composite_terms: list[torch.Tensor] = []
     reduced_mats: list[torch.Tensor] = []
     target_ws: list[torch.Tensor] = []
 
     atom_off = 0
     pair_off = 0
     eye3 = torch.eye(3, device=device, dtype=torch.float64)
-    for s, r_np in zip(batch_samples, rots_np, strict=True):
+    for mol_i, (s, r_np) in enumerate(zip(batch_samples, rots_np, strict=True)):
         n = s.natoms
         n_pairs = n * (n - 1) // 2
         h_rot = _assemble_single_dense(
@@ -455,18 +537,42 @@ def dft_spectral_batch_loss(
         f_t = torch.as_tensor(s.f_orb, device=device, dtype=torch.float64)
         z_t = torch.as_tensor(s.z, device=device, dtype=torch.long)
 
-        # Direct rotational-torque force consistency on raw prediction: H (e_a x dx) + e_a x F_orb = 0
+        # Direct rotational-torque force consistency on raw prediction:
+        # When born_huang_basis=True, H (e_a x dx) === 0 structurally without non-equilibrium force coupling.
         dx = pos_t - pos_t.mean(dim=0, keepdim=True)
         rot_x = torch.linalg.cross(eye3[:, None, :], dx[None, :, :], dim=-1).reshape(3, 3 * n).T  # (3N, 3)
-        rot_f = torch.linalg.cross(eye3[:, None, :], f_t[None, :, :], dim=-1).reshape(3, 3 * n).T  # (3N, 3)
-        torque_res = (h_ref @ rot_x + rot_f) / math.sqrt(max(3 * n, 1))
+        if bool(model.head.config.get("born_huang_basis", False)):
+            torque_res = (h_ref @ rot_x) / math.sqrt(max(3 * n, 1))
+        else:
+            rot_f = torch.linalg.cross(eye3[:, None, :], f_t[None, :, :], dim=-1).reshape(3, 3 * n).T  # (3N, 3)
+            torque_res = (h_ref @ rot_x + rot_f) / math.sqrt(max(3 * n, 1))
         torque_terms.append(torque_res.abs().mean())
 
-        if train_through_projection and projector is not None:
+        if (
+            train_through_projection
+            and projector is not None
+            and not bool(model.head.config.get("born_huang_basis", False))
+        ):
             h_eval = projector(h_ref, pos_t, f_t, z_t)
         else:
             h_eval = h_ref
         pred_mats64.append(h_eval)
+
+        if dft_loss_mode in ("block_rmse", "composite"):
+            h_dft_t = torch.as_tensor(s.h_dft_sym, device=device, dtype=torch.float64)
+            if dft_loss_mode == "block_rmse":
+                err_b = (h_eval - h_dft_t).reshape(n, 3, n, 3).permute(0, 2, 1, 3)
+                b_scale = err_b.detach().abs().amax(dim=(-2, -1), keepdim=True).clamp_min(1e-12)
+                b_norm = (b_scale.squeeze(-1).squeeze(-1) / 3.0) * torch.linalg.vector_norm(
+                    err_b / b_scale, dim=(-2, -1)
+                )
+                block_rmse_terms.append(b_norm.mean())
+            else:
+                composite_terms.append(
+                    _dense_stage1_composite_single(
+                        h_eval, h_dft_t, pos_t, z_t, step_seed=step_seed * 100 + mol_i
+                    )
+                )
 
         # Soft-4 Cartesian HVP error
         dirs_t = torch.as_tensor(s.soft_dirs, device=device, dtype=torch.float64)
@@ -517,16 +623,23 @@ def dft_spectral_batch_loss(
     torq_t = torch.stack(torque_terms)
     soft_t = torch.stack(soft_terms)
 
-    # Smooth log1p robust normalization with primary relative-Frobenius + Eckart spectral supervision
-    loss = (
-        0.75 * torch.log1p(relf_t / 0.015).mean()
-        + 0.75 * torch.log1p(eck_t / 0.004).mean()
-        + float(eig_weight) * torch.log1p(eig_maes / 0.030).mean()
-        + 0.55 * torch.log1p(low8_t / 0.050).mean()
-        + 0.20 * torch.log1p(ray_t / 0.035).mean()
-        + 0.35 * torch.log1p(soft_t / 0.300).mean()
-        + 0.35 * torch.log1p(torq_t / 0.040).mean()
-    ).float()
+    if dft_loss_mode == "block_rmse":
+        loss = torch.stack(block_rmse_terms).mean().float()
+    elif dft_loss_mode == "composite":
+        loss = torch.stack(composite_terms).mean().float()
+    elif dft_loss_mode == "spectral":
+        # Smooth log1p robust normalization with primary relative-Frobenius + Eckart spectral supervision
+        loss = (
+            0.75 * torch.log1p(relf_t / 0.015).mean()
+            + 0.75 * torch.log1p(eck_t / 0.004).mean()
+            + float(eig_weight) * torch.log1p(eig_maes / 0.030).mean()
+            + 0.55 * torch.log1p(low8_t / 0.050).mean()
+            + 0.20 * torch.log1p(ray_t / 0.035).mean()
+            + 0.35 * torch.log1p(soft_t / 0.300).mean()
+            + 0.35 * torch.log1p(torq_t / 0.040).mean()
+        ).float()
+    else:
+        raise ValueError(f"Unknown dft_loss_mode: {dft_loss_mode}")
 
     metrics = {
         "dft_loss": float(loss.detach()),
@@ -537,6 +650,47 @@ def dft_spectral_batch_loss(
         "soft4_rel": float(soft_t.detach().mean()),
         "torque_mae": float(torq_t.detach().mean()),
     }
+    if need_ef and base_out is not None:
+        if energy_loss_weight > 0:
+            from orb_models.common.models.graph_regressor import mean_error
+
+            energy_head = model.base.heads[model.base.energy_name]
+            inter_pred = base_out[model.base.energy_name].reshape(-1)
+            inter_tgt = torch.tensor(
+                [s.e_orb_inter for s in batch_samples], device=device, dtype=inter_pred.dtype
+            )
+            e_loss = mean_error(
+                energy_head._normalize(inter_pred, graph, online=False),
+                energy_head._normalize(inter_tgt, graph, online=False),
+                energy_head.loss_type,
+            )
+            loss = loss + float(energy_loss_weight) * e_loss
+            metrics["e_anchor_loss"] = float(e_loss.detach())
+        if forces_loss_weight > 0:
+            from orb_models.forcefield.models.loss import forces_loss_function
+
+            pred_f = base_out[model.base.grad_forces_name]
+            rot_f_list = [(s.f_orb @ r.T).astype(np.float32) for s, r in zip(batch_samples, rots_np, strict=True)]
+            tgt_f = torch.from_numpy(np.concatenate(rot_f_list, axis=0)).to(device=device, dtype=pred_f.dtype)
+            norm = model.base.grad_forces_normalizer
+            was_online = norm.online
+            norm.online = False
+            try:
+                f_loss = forces_loss_function(
+                    raw_pred=pred_f,
+                    raw_target=tgt_f,
+                    raw_gold_target=tgt_f,
+                    name=model.base.forces_name,
+                    normalizer=norm,
+                    n_node=graph.n_node,
+                    fix_atoms=graph.fix_atoms,
+                    loss_type=model.base.forces_loss_type,
+                    training=False,
+                ).loss
+            finally:
+                norm.online = was_online
+            loss = loss + float(forces_loss_weight) * f_loss
+            metrics["f_anchor_loss"] = float(f_loss.detach())
     return loss, metrics
 
 
@@ -574,6 +728,18 @@ def main() -> None:
     parser.add_argument("--train-through-projection", action="store_true")
     parser.add_argument("--refresh-projector", action="store_true", help="Refresh RigidProjection table at each validation")
     parser.add_argument("--eig-weight", type=float, default=1.0)
+    parser.add_argument(
+        "--dft-loss-mode",
+        choices=("spectral", "block_rmse", "composite"),
+        default="spectral",
+        help="Stage-2 DFT objective: default spectral log1p, HIP-UMA-style block_rmse, or Stage-1 composite",
+    )
+    parser.add_argument(
+        "--replay-loss-mode",
+        choices=("auto", "composite", "block_rmse"),
+        default="auto",
+        help="OMol25 teacher replay objective ('auto' uses block_rmse when dft_loss_mode=block_rmse else composite)",
+    )
     parser.add_argument("--val-every", type=int, default=500)
     parser.add_argument(
         "--selection-metric",
@@ -582,6 +748,18 @@ def main() -> None:
     )
     parser.add_argument("--ema-decay", type=float, default=0.995)
     parser.add_argument("--grad-clip", type=float, default=2.0)
+    parser.add_argument("--dft-subset-manifest", type=Path, default=None, help="Optional .npz/.npy filtering dft_train_3451 omol_index")
+    parser.add_argument("--dft-subset-key", type=str, default=None, help="Key inside --dft-subset-manifest")
+    parser.add_argument("--replay-subset-manifest", type=Path, default=None, help="Optional .npz/.npy filtering OMol25 replay global UIDs")
+    parser.add_argument("--replay-subset-key", type=str, default=None, help="Key inside --replay-subset-manifest")
+    parser.add_argument("--uid-table", type=Path, default=_env_path("HIP_ORB_UID_TABLE"), help="Precomputed 10.8M int64 orb_uid_table.npy")
+    parser.add_argument("--replay-max-atoms", type=int, default=200, help="Max atom count for OMol25 replay structures")
+    parser.add_argument("--clean-teacher-eckart", action="store_true", help="Pre-project OMol25 replay teacher targets onto symmetric Eckart subspace")
+    parser.add_argument("--save-rigid-table", action="store_true", help="Also embed RigidProjection table into born_huang_basis checkpoints")
+    parser.add_argument("--train-base", action="store_true", help="Unfreeze OrbMol-v2 backbone during Stage-2 DFT fine-tuning")
+    parser.add_argument("--base-lr", type=float, default=3e-6, help="Backbone peak LR when --train-base is enabled")
+    parser.add_argument("--energy-loss-weight", type=float, default=5.0)
+    parser.add_argument("--forces-loss-weight", type=float, default=10.0)
     parser.add_argument("--seed", type=int, default=474)
     parser.add_argument("--device", type=str, default="cuda")
     args = parser.parse_args()
@@ -606,7 +784,12 @@ def main() -> None:
     if hc.get("head_type") == "cartesian_tensor_o3":
         from hip_orb.cartesian_tensor_head import CartesianTensorHIPOrb as ModelCls
 
-        extra_hc = {"readout_version": int(hc.get("readout_version", 1))}
+        extra_hc = {
+            "readout_version": int(hc.get("readout_version", 1)),
+            "born_huang_basis": bool(hc.get("born_huang_basis", False)),
+            "charge_response_v2": bool(hc.get("charge_response_v2", False)),
+            "num_angular_channels": int(hc.get("num_angular_channels", 8)),
+        }
     else:
         ModelCls = EquivariantHIPOrb
         extra_hc = {}
@@ -640,6 +823,23 @@ def main() -> None:
         print(f"[Init] Loaded EMA distillation weights from {args.init_checkpoint} (step={ckpt.get('step')})", flush=True)
     else:
         print(f"[Init] Loaded raw head weights from {args.init_checkpoint}", flush=True)
+    if "base" in ckpt:
+        model.base.load_state_dict(ckpt["base"], strict=True)
+        if ckpt.get("base_ema") is not None and "shadow" in ckpt["base_ema"]:
+            with torch.no_grad():
+                for name, param in model.base.named_parameters():
+                    if name in ckpt["base_ema"]["shadow"]:
+                        param.copy_(ckpt["base_ema"]["shadow"][name].to(device=device, dtype=param.dtype))
+        print(f"[Init] Loaded base backbone weights from {args.init_checkpoint}", flush=True)
+    if hc.get("clean_teacher_eckart", False) or args.clean_teacher_eckart:
+        model.head.config["clean_teacher_eckart"] = True
+    clean_replay_eckart = bool(
+        args.clean_teacher_eckart
+        or hc.get("clean_teacher_eckart", False)
+        or hc.get("born_huang_basis", False)
+    )
+    if args.train_base:
+        model.set_train_base(True)
 
     # Load validation cohorts
     all_val = load_cached_dft_npz(args.dft_val_npz)
@@ -653,6 +853,13 @@ def main() -> None:
 
     # Load 3,451 DFT training set & verify zero overlap with ALL validation & large36 sets!
     dft_train = load_dft_train_samples(args.dft_train_h5, model, device, forbidden_ids=all_val_ids | dev_ids)
+    allowed_dft_ids = _load_subset_uids(args.dft_subset_manifest, args.dft_subset_key)
+    if allowed_dft_ids is not None:
+        dft_set = {int(x) for x in allowed_dft_ids}
+        dft_train = [s for s in dft_train if s.omol_index in dft_set]
+        if not dft_train:
+            raise ValueError(f"DFT subset {args.dft_subset_key!r} matched 0 training samples!")
+        print(f"[DFT Subset] Filtered DFT training set to {len(dft_train)} structures ({args.dft_subset_key})", flush=True)
 
     # Fit initial 96-bin RigidProjection variance table on DFT train residuals
     table_init = fit_rigid_projection_table(model, dft_train, device)
@@ -678,14 +885,28 @@ def main() -> None:
     # Optional OMol25 teacher replay loader
     replay_iter = None
     replay_loader = None
+    need_ef_replay = bool(args.train_base and (args.energy_loss_weight > 0 or args.forces_loss_weight > 0))
     if args.train_index is not None and args.train_index.exists() and args.replay_weight > 0:
-        t_ds = OrbMolDataset(args.train_index, training_only=True, cache_mode="arrays", cache_bytes=256 << 20, max_open=8)
-        sel = np.flatnonzero((t_ds.natoms >= 2) & (t_ds.natoms <= 200))
-        counts = np.diff(t_ds.ptr)[sel]
-        t_ds.paths = [t_ds.paths[i] for i in sel]
-        t_ds.sources = [t_ds.sources[i] for i in sel]
-        t_ds.natoms = t_ds.natoms[sel]
-        t_ds.ptr = np.r_[0, np.cumsum(counts)]
+        t_ds = OrbMolDataset(
+            args.train_index,
+            training_only=not need_ef_replay,
+            cache_mode="arrays",
+            cache_bytes=256 << 20,
+            max_open=8,
+        )
+        rep_uids = _load_subset_uids(args.replay_subset_manifest, args.replay_subset_key)
+        uid_table = (
+            np.load(args.uid_table, mmap_mode="r")
+            if (rep_uids is not None and args.uid_table is not None and args.uid_table.exists())
+            else None
+        )
+        t_ds.filter_subset(
+            min_atoms=2,
+            max_atoms=args.replay_max_atoms,
+            allowed_uids=rep_uids,
+            uid_table=uid_table,
+        )
+        print(f"[Replay] Active OMol25 replay pool: {len(t_ds):,} structures across {len(t_ds.paths):,} shards", flush=True)
         replay_plan = args.output / "replay_plan.npz"
         try:
             r_sampler = BalancedBatchSampler(
@@ -733,11 +954,30 @@ def main() -> None:
             if rows:
                 yield rows
 
-    opt = torch.optim.AdamW(model.head.parameters(), lr=args.lr, betas=(0.9, 0.95), weight_decay=0.0, fused=True)
-    sched = torch.optim.lr_scheduler.OneCycleLR(
-        opt, max_lr=args.lr, total_steps=args.steps, pct_start=0.08, cycle_momentum=False
-    )
+    if args.train_base:
+        head_params = [p for p in model.head.parameters() if p.requires_grad]
+        base_params = [p for p in model.base.parameters() if p.requires_grad]
+        opt = torch.optim.AdamW(
+            [
+                {"params": head_params, "lr": args.lr},
+                {"params": base_params, "lr": args.base_lr},
+            ],
+            betas=(0.9, 0.95),
+            weight_decay=0.0,
+            fused=True,
+        )
+        sched = torch.optim.lr_scheduler.OneCycleLR(
+            opt, max_lr=[args.lr, args.base_lr], total_steps=args.steps, pct_start=0.08, cycle_momentum=False
+        )
+        grad_params = head_params + base_params
+    else:
+        grad_params = list(model.head.parameters())
+        opt = torch.optim.AdamW(grad_params, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.0, fused=True)
+        sched = torch.optim.lr_scheduler.OneCycleLR(
+            opt, max_lr=args.lr, total_steps=args.steps, pct_start=0.08, cycle_momentum=False
+        )
     ema = EMAHead(model.head, decay=args.ema_decay)
+    base_ema = EMAHead(model.base, decay=args.ema_decay) if args.train_base else None
 
     best_score = float("inf")
     dft_stream = _dft_batch_stream()
@@ -755,6 +995,10 @@ def main() -> None:
             projector=projector,
             train_through_projection=args.train_through_projection,
             eig_weight=args.eig_weight,
+            dft_loss_mode=args.dft_loss_mode,
+            step_seed=args.seed * 100000 + step,
+            energy_loss_weight=args.energy_loss_weight if args.train_base else 0.0,
+            forces_loss_weight=args.forces_loss_weight if args.train_base else 0.0,
         )
         total_loss = loss_dft
 
@@ -767,11 +1011,17 @@ def main() -> None:
             r_batch = prepare_packed(r_batch, seed=args.seed * 100000 + step)
             r_sizes = tuple(int(x) for x in r_batch["sizes"].tolist())
             r_graph = packed_graph(r_batch, model.adapter, device)
+            r_base_out = model.base(r_graph) if need_ef_replay else None
             r_ix = compact_indices(r_sizes, str(device))
-            r_feat = model.features(r_graph, sizes=r_batch["sizes"])
+            r_feat = model.features(r_graph, sizes=r_batch["sizes"], base_out=r_base_out)
             r_feat.packed_layout = r_ix
             pb, pd = model.head._batched_forward(r_feat, as_tensor="pair-blocks")
             masses = atomic_mass_table(str(device))[r_graph.node_features["atomic_numbers"].long()]
+            eff_replay_mode = (
+                ("block_rmse" if args.dft_loss_mode == "block_rmse" else "composite")
+                if args.replay_loss_mode == "auto"
+                else args.replay_loss_mode
+            )
             r_loss, r_terms = equivariant_packed_loss(
                 pb,
                 pd,
@@ -781,17 +1031,57 @@ def main() -> None:
                 masses,
                 r_ix,
                 len(r_sizes),
-                loss_mode="composite",
+                loss_mode=eff_replay_mode,
                 step_seed=step,
+                clean_teacher_eckart=clean_replay_eckart,
             )
+            if need_ef_replay and r_base_out is not None:
+                from orb_models.common.models.graph_regressor import mean_error
+                from orb_models.forcefield.models.loss import forces_loss_function
+
+                rot_t = r_batch["rotation"].to(device, non_blocking=True)
+                if args.energy_loss_weight > 0:
+                    eh = model.base.heads[model.base.energy_name]
+                    ip = r_base_out[model.base.energy_name].reshape(-1)
+                    te = r_batch["energy"].to(device=device, dtype=torch.float64, non_blocking=True).reshape(-1)
+                    ref_e = eh.reference(r_graph.atomic_numbers, r_graph.n_node).reshape(-1).double()
+                    it = (te - ref_e).to(ip.dtype)
+                    r_loss = r_loss + float(args.energy_loss_weight) * mean_error(
+                        eh._normalize(ip, r_graph, online=False),
+                        eh._normalize(it, r_graph, online=False),
+                        eh.loss_type,
+                    )
+                if args.forces_loss_weight > 0:
+                    pf = r_base_out[model.base.grad_forces_name]
+                    tf = (r_batch["forces"].to(device=device, dtype=torch.float64, non_blocking=True) @ rot_t.double().T).to(pf.dtype)
+                    norm_f = model.base.grad_forces_normalizer
+                    was_on = norm_f.online
+                    norm_f.online = False
+                    try:
+                        fl = forces_loss_function(
+                            raw_pred=pf,
+                            raw_target=tf,
+                            raw_gold_target=tf,
+                            name=model.base.forces_name,
+                            normalizer=norm_f,
+                            n_node=r_graph.n_node,
+                            fix_atoms=r_graph.fix_atoms,
+                            loss_type=model.base.forces_loss_type,
+                            training=False,
+                        ).loss
+                    finally:
+                        norm_f.online = was_on
+                    r_loss = r_loss + float(args.forces_loss_weight) * fl
             total_loss = total_loss + float(args.replay_weight) * r_loss
             m_dft["replay_loss"] = r_terms["loss"]
 
         total_loss.backward()
-        gnorm = float(torch.nn.utils.clip_grad_norm_(model.head.parameters(), args.grad_clip))
+        gnorm = float(torch.nn.utils.clip_grad_norm_(grad_params, args.grad_clip))
         if math.isfinite(gnorm):
             opt.step()
             ema.update(model.head)
+            if base_ema is not None:
+                base_ema.update(model.base)
         else:
             opt.zero_grad(set_to_none=True)
         sched.step()
@@ -807,7 +1097,8 @@ def main() -> None:
 
         if step % args.val_every == 0 or step == args.steps:
             table_cur_holder = None
-            with ema.average_parameters(model.head):
+            ctx_b = base_ema.average_parameters(model.base) if base_ema is not None else contextlib.nullcontext()
+            with ema.average_parameters(model.head), ctx_b:
                 table_cur = fit_rigid_projection_table(model, dft_train, device)
                 table_cur_holder = table_cur
                 proj_cur = RigidProjection(table_cur, steps=6).to(device)
@@ -861,23 +1152,30 @@ def main() -> None:
                         f"[H_MAE={pl['median_hessian_mae']:.5f}]\n",
                         flush=True,
                     )
+                is_bh = bool(model.head.config.get("born_huang_basis", False))
+                sel_cohort = r895 if (is_bh and not args.train_through_projection) else p895
                 if args.selection_metric == "relative_frobenius":
-                    score = p895["median_relative_frobenius"] + 0.10 * p895["median_eigenvalue_mae"]
+                    score = sel_cohort["median_relative_frobenius"] + 0.10 * sel_cohort["median_eigenvalue_mae"]
                 else:
-                    score = p895["median_hessian_mae"] + 0.08 * p895["median_eigenvalue_mae"]
+                    score = sel_cohort["median_hessian_mae"] + 0.08 * sel_cohort["median_eigenvalue_mae"]
                 payload = {
                     "step": step,
                     "head_config": dict(model.head.config),
                     "head": model.head.state_dict(),
-                    "table": table_cur,
+                    "table": None if (is_bh and not args.save_rigid_table) else table_cur,
                     "validation": rec,
                 }
+                if args.train_base:
+                    payload["train_base"] = True
+                    payload["base"] = model.base.state_dict()
                 torch.save(payload, args.output / f"dft_ft_step_{step}.pt")
-                np.save(args.output / f"table_step_{step}.npy", table_cur)
+                if not is_bh or args.save_rigid_table:
+                    np.save(args.output / f"table_step_{step}.npy", table_cur)
                 if score < best_score:
                     best_score = score
                     torch.save(payload, args.output / "dft_ft_best.pt")
-                    np.save(args.output / "table_best.npy", table_cur)
+                    if not is_bh or args.save_rigid_table:
+                        np.save(args.output / "table_best.npy", table_cur)
             if args.refresh_projector and table_cur_holder is not None:
                 projector = RigidProjection(table_cur_holder, steps=6).to(device)
 

@@ -13,8 +13,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-import triton
-import triton.language as tl
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # macOS / CPU-only environments fall back to eager PyTorch kernels
+    from types import SimpleNamespace
+
+    triton = SimpleNamespace(jit=lambda fn: fn, cdiv=lambda x, y: (x + y - 1) // y)
+    tl = SimpleNamespace(constexpr=int)
 
 
 @dataclass

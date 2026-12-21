@@ -59,7 +59,70 @@ class OrbMolDataset(Dataset):
         self.backend, self.cache_mode = backend, cache_mode
         self.fields = tuple(key for key in FIELDS if not training_only or key not in ("energy", "forces"))
         self.cache_bytes, self.max_open, self.chunk_cache_bytes = cache_bytes, max_open, chunk_cache_bytes
+        self.shard_rows: list[np.ndarray] | None = None
         self._reset()
+
+    def filter_subset(
+        self,
+        *,
+        min_atoms: int = 2,
+        max_atoms: int = 350,
+        allowed_uids: np.ndarray | None = None,
+        uid_table: np.ndarray | None = None,
+    ) -> None:
+        """Filter dataset in-place by atom count and optional sorted global UIDs ((partition<<60)|omol_index)."""
+        if allowed_uids is None:
+            sel = np.flatnonzero((self.natoms >= min_atoms) & (self.natoms <= max_atoms))
+            counts = np.diff(self.ptr)[sel]
+            self.paths = [self.paths[i] for i in sel]
+            self.sources = [self.sources[i] for i in sel]
+            self.natoms = self.natoms[sel]
+            self.ptr = np.r_[0, np.cumsum(counts)]
+            self.shard_rows = None
+            return
+
+        allowed = np.sort(np.asarray(allowed_uids, dtype=np.int64))
+        if uid_table is not None:
+            u_all = np.asarray(uid_table, dtype=np.int64)
+            if len(u_all) != int(self.ptr[-1]):
+                raise ValueError(f"uid_table length {len(u_all)} != dataset length {int(self.ptr[-1])}")
+            pos = np.searchsorted(allowed, u_all)
+            in_sub = (pos < len(allowed)) & (allowed[np.minimum(pos, max(0, len(allowed) - 1))] == u_all)
+        else:
+            in_sub = None
+
+        new_paths, new_sources, new_natoms, new_rows, counts = [], [], [], [], []
+        for s in range(len(self.paths)):
+            n = int(self.natoms[s])
+            if n < min_atoms or n > max_atoms:
+                continue
+            lo, hi = int(self.ptr[s]), int(self.ptr[s + 1])
+            if in_sub is not None:
+                rows_s = np.flatnonzero(in_sub[lo:hi]).astype(np.int32)
+            else:
+                p = self.paths[s]
+                part = 1 if "training_additions" in str(p) else 0
+                with h5py.File(p, "r") as f:
+                    ids = f["omol_index"][:].astype(np.int64)
+                if part == 1:
+                    ids = ids | (np.int64(1) << np.int64(60))
+                idx = np.searchsorted(allowed, ids)
+                m = (idx < len(allowed)) & (allowed[np.minimum(idx, max(0, len(allowed) - 1))] == ids)
+                rows_s = np.flatnonzero(m).astype(np.int32)
+            if len(rows_s) > 0:
+                new_paths.append(self.paths[s])
+                new_sources.append(self.sources[s])
+                new_natoms.append(n)
+                new_rows.append(rows_s)
+                counts.append(len(rows_s))
+        if not counts:
+            raise ValueError("Subset filter selected 0 samples from OrbMolDataset")
+        self.paths = new_paths
+        self.sources = new_sources
+        self.natoms = np.asarray(new_natoms, dtype=np.int32)
+        self.shard_rows = new_rows
+        self.ptr = np.r_[0, np.cumsum(counts, dtype=np.int64)]
+        self.close()
 
     def _reset(self):
         self._pid = os.getpid()
@@ -130,6 +193,8 @@ class OrbMolDataset(Dataset):
             raise IndexError(index)
         shard = int(np.searchsorted(self.ptr, index, side="right") - 1)
         row = int(index - self.ptr[shard])
+        if self.shard_rows is not None:
+            row = int(self.shard_rows[shard][row])
         n = int(self.natoms[shard])
         width = (3 * n) * (3 * n + 1) // 2
         values = self._payload(shard)
@@ -156,6 +221,8 @@ class OrbMolDataset(Dataset):
             n = int(self.natoms[shard])
             width = 3 * n * (3 * n + 1) // 2
             rows = np.asarray([index - self.ptr[shard] for _, index in group])
+            if self.shard_rows is not None:
+                rows = self.shard_rows[shard][rows].astype(np.int64)
             payload = self._payload(shard)
             fields = {}
             for key, values in payload.items():

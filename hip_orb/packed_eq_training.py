@@ -20,8 +20,18 @@ for _blas_var in (
 ):
     os.environ.setdefault(_blas_var, "1")
 
+if int(os.environ.get("WORLD_SIZE", "1")) > 1:
+    _lr_env = os.environ.get("LOCAL_RANK", "0")
+    for _cvar in ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "WARP_CACHE_PATH"):
+        _cval = os.environ.get(_cvar, "").strip()
+        if _cval and not _cval.endswith(f"_r{_lr_env}"):
+            _new_cval = f"{_cval}_r{_lr_env}"
+            os.makedirs(_new_cval, exist_ok=True)
+            os.environ[_cvar] = _new_cval
+
 import numpy as np
 import torch
+import torch.distributed as dist
 from ase import Atoms
 from ase.data import atomic_masses
 
@@ -568,10 +578,25 @@ def equivariant_packed_loss(
     lambda_hvp: float = 0.5,
     step_seed: int = 7,
     sync_metrics: bool = True,
+    clean_teacher_eckart: bool = False,
 ) -> tuple[torch.Tensor, dict]:
     """Compute physics-aligned block + multi-block coherent HVP/torque loss without dense matrices."""
     target_blocks = rotate_hessians(upper[indices["pair_upper"]], rotation)
     target_diag = rotate_hessians(upper[indices["diag_upper"]], rotation)
+    if clean_teacher_eckart:
+        from hip_orb.v3_physics import project_packed_blocks_eckart
+
+        with torch.no_grad():
+            target_blocks, target_diag = project_packed_blocks_eckart(
+                target_blocks,
+                target_diag,
+                positions,
+                masses,
+                indices["i"],
+                indices["j"],
+                indices["node_owner"],
+                n_mols,
+            )
 
     err_blocks = pred_blocks - target_blocks  # (P, 3, 3)
     err_diag = pred_diag - target_diag  # (N, 3, 3)
@@ -590,7 +615,7 @@ def equivariant_packed_loss(
                 "loss": float(tot_t.detach()),
                 "block_loss": float(blk_t.detach()),
                 "rot_loss": float(rot_t.detach()) if isinstance(rot_t, torch.Tensor) else float(rot_t),
-                "hvp_loss": float(hvp_t.detach()) if isinstance(hvp_t.detach(), torch.Tensor) else float(hvp_t),
+                "hvp_loss": float(hvp_t.detach()) if isinstance(hvp_t, torch.Tensor) else float(hvp_t),
                 "raw_block_rmse": float(raw_block_rmse_t),
             }
         z = tot_t.detach().new_zeros(())
@@ -606,6 +631,47 @@ def equivariant_packed_loss(
         pair_rmse = torch.linalg.vector_norm(err_blocks, dim=(1, 2)) / 3.0
         diag_rmse = torch.linalg.vector_norm(err_diag, dim=(1, 2)) / 3.0
         total = (pair_rmse * indices["pair_weight"]).sum() + (diag_rmse * indices["diag_weight"]).sum()
+        return total, _pack_terms(total, total, 0.0, 0.0)
+
+    if loss_mode == "mse":
+        pair_mse = err_blocks.square().mean(dim=(1, 2))
+        diag_mse = err_diag.square().mean(dim=(1, 2))
+        total = (pair_mse * indices["pair_weight"]).sum() + (diag_mse * indices["diag_weight"]).sum()
+        return total, _pack_terms(total, total, 0.0, 0.0)
+
+    if loss_mode == "global_frob":
+        i_idx = indices["i"]
+        node_owner = indices["node_owner"]
+        pair_owner = node_owner[i_idx]
+        mol_err_sq = torch.zeros(n_mols, device=err_diag.device, dtype=torch.float64)
+        mol_err_sq.index_add_(0, node_owner, err_diag.double().square().sum(dim=(1, 2)))
+        if i_idx.numel() > 0:
+            mol_err_sq.index_add_(0, pair_owner, 2.0 * err_blocks.double().square().sum(dim=(1, 2)))
+        if "sizes_gpu" in indices:
+            n_at = indices["sizes_gpu"].to(device=err_diag.device, dtype=torch.float64).clamp_min(1.0)
+        else:
+            n_at = (
+                torch.zeros(n_mols, device=err_diag.device, dtype=torch.float64)
+                .index_add_(0, node_owner, torch.ones_like(node_owner, dtype=torch.float64))
+                .clamp_min(1.0)
+            )
+        mol_rmse = ((mol_err_sq / (9.0 * n_at.square())) + 1e-16).sqrt()
+        total = mol_rmse.mean().to(dtype=err_diag.dtype)
+        return total, _pack_terms(total, total, 0.0, 0.0)
+
+    if loss_mode == "rel_frob":
+        i_idx = indices["i"]
+        node_owner = indices["node_owner"]
+        pair_owner = node_owner[i_idx]
+        mol_err_sq = torch.zeros(n_mols, device=err_diag.device, dtype=torch.float64)
+        mol_tgt_sq = torch.zeros(n_mols, device=err_diag.device, dtype=torch.float64)
+        mol_err_sq.index_add_(0, node_owner, err_diag.double().square().sum(dim=(1, 2)))
+        mol_tgt_sq.index_add_(0, node_owner, target_diag.double().square().sum(dim=(1, 2)))
+        if i_idx.numel() > 0:
+            mol_err_sq.index_add_(0, pair_owner, 2.0 * err_blocks.double().square().sum(dim=(1, 2)))
+            mol_tgt_sq.index_add_(0, pair_owner, 2.0 * target_blocks.double().square().sum(dim=(1, 2)))
+        mol_rel = (mol_err_sq + 1e-16).sqrt() / mol_tgt_sq.sqrt().clamp_min(1e-6)
+        total = mol_rel.mean().to(dtype=err_diag.dtype)
         return total, _pack_terms(total, total, 0.0, 0.0)
 
     # Hybrid Mass-Weighted Charbonnier + 0.5*MAE Pair/Diag Loss
@@ -699,6 +765,20 @@ class _StridedRankBatchSampler:
                 yield batch
 
 
+def _load_subset_uids(manifest_path: Path | None, subset_key: str | None) -> np.ndarray | None:
+    if manifest_path is None:
+        return None
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"Subset manifest not found: {manifest_path}")
+    if manifest_path.suffix == ".npy":
+        return np.sort(np.load(manifest_path, allow_pickle=False).astype(np.int64))
+    with np.load(manifest_path, allow_pickle=False) as d:
+        key = subset_key if subset_key else (next(iter(d.keys())) if len(d.keys()) == 1 else "")
+        if not key or key not in d:
+            raise KeyError(f"Subset key {subset_key!r} not in {manifest_path} (available: {list(d.keys())})")
+        return np.sort(d[key].astype(np.int64))
+
+
 def packed_eq_step(
     model: EquivariantHIPOrb,
     optimizer: torch.optim.Optimizer,
@@ -712,6 +792,13 @@ def packed_eq_step(
     lambda_hvp: float = 0.5,
     grad_clip: float = 5.0,
     head_runner: torch.nn.Module | None = None,
+    base_ema: EMAHead | None = None,
+    hessian_loss_weight: float = 1.0,
+    energy_loss_weight: float = 0.0,
+    forces_loss_weight: float = 0.0,
+    rotational_grad_weight: float = 0.0,
+    base_loss_mode: str = "orbmol_native",
+    clean_teacher_eckart: bool = False,
 ) -> tuple[dict[str, torch.Tensor], int, int]:
     if "rotated_coords" not in batch:
         batch = prepare_packed(batch, seed=step_seed)
@@ -729,7 +816,11 @@ def packed_eq_step(
     else:
         indices = compact_indices(sizes_tuple, str(device))
 
-    feature = model.features(graph, sizes=batch["sizes"])
+    train_base = bool(getattr(model, "_train_base", False))
+    need_ef = train_base and (energy_loss_weight > 0 or forces_loss_weight > 0 or rotational_grad_weight > 0)
+    base_out = model.base(graph) if need_ef else None
+
+    feature = model.features(graph, sizes=batch["sizes"], base_out=base_out)
     feature.packed_layout = indices
 
     runner_mod = model.head if head_runner is None else head_runner
@@ -738,7 +829,7 @@ def packed_eq_step(
     rotation = batch["rotation"].to(device, non_blocking=True)
     masses = atomic_mass_table(str(device))[graph.node_features["atomic_numbers"].long()]
 
-    loss, terms = equivariant_packed_loss(
+    h_loss, terms = equivariant_packed_loss(
         pred_blocks,
         pred_diag,
         upper,
@@ -752,18 +843,92 @@ def packed_eq_step(
         lambda_hvp=lambda_hvp,
         step_seed=step_seed,
         sync_metrics=False,
+        clean_teacher_eckart=clean_teacher_eckart,
     )
+
+    if train_base:
+        loss = float(hessian_loss_weight) * h_loss
+        terms["h_loss"] = h_loss.detach()
+        if energy_loss_weight > 0 and base_out is not None:
+            energy_head = model.base.heads[model.base.energy_name]
+            interaction_pred = base_out[model.base.energy_name].reshape(-1)
+            target_energy = batch["energy"].to(device=device, dtype=torch.float64, non_blocking=True).reshape(-1)
+            reference = energy_head.reference(graph.atomic_numbers, graph.n_node).reshape(-1).double()
+            interaction_target = (target_energy - reference).to(interaction_pred.dtype)
+            if base_loss_mode == "orbmol_native":
+                from orb_models.common.models.graph_regressor import mean_error
+
+                norm_target = energy_head._normalize(interaction_target, graph, online=False)
+                norm_pred = energy_head._normalize(interaction_pred, graph, online=False)
+                e_loss = mean_error(norm_pred, norm_target, energy_head.loss_type)
+            else:
+                energy_err_per_atom = (interaction_pred - interaction_target) / graph.n_node.to(interaction_pred.dtype)
+                e_loss = torch.nn.functional.huber_loss(
+                    energy_err_per_atom, torch.zeros_like(energy_err_per_atom), delta=0.01
+                )
+            loss = loss + float(energy_loss_weight) * e_loss
+            terms["e_loss"] = e_loss.detach()
+        if forces_loss_weight > 0 and base_out is not None:
+            pred_forces = base_out[model.base.grad_forces_name]
+            forces = batch["forces"].to(device=device, dtype=torch.float64, non_blocking=True)
+            target_forces = (forces @ rotation.double().T).to(pred_forces.dtype)
+            if base_loss_mode == "orbmol_native":
+                from orb_models.forcefield.models.loss import forces_loss_function
+
+                norm = model.base.grad_forces_normalizer
+                was_online = norm.online
+                norm.online = False
+                try:
+                    f_loss = forces_loss_function(
+                        raw_pred=pred_forces,
+                        raw_target=target_forces,
+                        raw_gold_target=target_forces,
+                        name=model.base.forces_name,
+                        normalizer=norm,
+                        n_node=graph.n_node,
+                        fix_atoms=graph.fix_atoms,
+                        loss_type=model.base.forces_loss_type,
+                        training=False,
+                    ).loss
+                finally:
+                    norm.online = was_online
+            else:
+                f_loss = torch.nn.functional.huber_loss(pred_forces, target_forces, delta=0.01)
+            loss = loss + float(forces_loss_weight) * f_loss
+            terms["f_loss"] = f_loss.detach()
+        if rotational_grad_weight > 0 and base_out is not None and model.base.grad_rotation_name in base_out:
+            r_grad_loss = torch.linalg.norm(base_out[model.base.grad_rotation_name], dim=(1, 2)).mean()
+            loss = loss + float(rotational_grad_weight) * r_grad_loss
+            terms["rot_grad_loss"] = r_grad_loss.detach()
+        terms["loss"] = loss.detach()
+        grad_params = [p for p in model.parameters() if p.requires_grad]
+    else:
+        loss = h_loss
+        grad_params = list(model.head.parameters())
 
     optimizer.zero_grad(set_to_none=True)
     loss.backward()
-    grad_norm_t = torch.nn.utils.clip_grad_norm_(model.head.parameters(), grad_clip)
-    for p in model.head.parameters():
+    if train_base and dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+        req_base = [p for p in model.base.parameters() if p.requires_grad]
+        if req_base:
+            grads = [p.grad if p.grad is not None else torch.zeros_like(p) for p in req_base]
+            flat = torch._utils._flatten_dense_tensors(grads)
+            dist.all_reduce(flat, op=dist.ReduceOp.AVG)
+            for p, synced in zip(req_base, torch._utils._unflatten_dense_tensors(flat, grads), strict=True):
+                if p.grad is None:
+                    p.grad = synced
+                else:
+                    p.grad.copy_(synced)
+    grad_norm_t = torch.nn.utils.clip_grad_norm_(grad_params, grad_clip)
+    for p in grad_params:
         if p.grad is not None:
             p.grad.nan_to_num_(0.0, 0.0, 0.0)
 
     optimizer.step()
     if ema is not None:
         ema.update(model.head)
+    if base_ema is not None and train_base:
+        base_ema.update(model.base)
     terms["grad_norm"] = grad_norm_t.detach()
     return terms, n_mols, n_atoms
 
@@ -791,6 +956,7 @@ def save_eq_checkpoint(
     epoch: int,
     best_dft_rel_frob: float,
     best_teacher_rel_frob: float,
+    base_ema: EMAHead | None = None,
     extra: dict | None = None,
 ) -> None:
     tmp = path.with_suffix(".tmp")
@@ -804,6 +970,10 @@ def save_eq_checkpoint(
         "best_dft_rel_frob": float(best_dft_rel_frob),
         "best_teacher_rel_frob": float(best_teacher_rel_frob),
     }
+    if getattr(model, "_train_base", False):
+        payload["train_base"] = True
+        payload["base"] = model.base.state_dict()
+        payload["base_ema"] = base_ema.state_dict() if base_ema is not None else None
     if extra:
         payload.update(extra)
     torch.save(payload, tmp)
@@ -848,13 +1018,21 @@ def main() -> None:
     parser.add_argument("--num-orb-layers", type=int, default=3)
     parser.add_argument("--readout-hidden", type=int, default=384)
     parser.add_argument("--readout-version", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--born-huang-basis", action="store_true", help="Enforce exact structural Born-Huang rotational & translational zero modes")
+    parser.add_argument("--charge-response-v2", action="store_true", help="Use strictly O(N) local bond charge-transfer + 2nd-order phi nabla^2 q")
+    parser.add_argument("--num-angular-channels", type=int, default=8, help="Number of 3-body star-Eckart angular spring channels per atom")
+    parser.add_argument("--clean-teacher-eckart", action="store_true", help="Pre-project OrbMol-v2 teacher targets onto symmetric mass-weighted Eckart vibrational subspace")
     parser.add_argument("--use-bf16-gemms", action="store_true")
     parser.add_argument("--no-scalar-gates", action="store_true")
     parser.add_argument("--gate-calibration-samples", type=int, default=64)
     parser.add_argument("--gate-slope", type=float, default=4.0)
 
     # Optimization & loss hyperparameters
-    parser.add_argument("--loss-mode", choices=("composite", "mass_charbonnier", "block_rmse"), default="composite")
+    parser.add_argument(
+        "--loss-mode",
+        choices=("composite", "mass_charbonnier", "block_rmse", "mse", "global_frob", "rel_frob"),
+        default="composite",
+    )
     parser.add_argument("--lambda-rot", type=float, default=0.5)
     parser.add_argument("--lambda-hvp", type=float, default=0.5)
     parser.add_argument("--lr", type=float, default=5e-4)
@@ -880,6 +1058,16 @@ def main() -> None:
     parser.add_argument("--batch-window-shards", type=int, default=16)
     parser.add_argument("--min-atoms", type=int, default=2)
     parser.add_argument("--max-atoms", type=int, default=350)
+    parser.add_argument("--subset-manifest", type=Path, default=None, help="Optional .npz/.npy of allowed global UIDs")
+    parser.add_argument("--subset-key", type=str, default=None, help="Key inside --subset-manifest .npz")
+    parser.add_argument("--uid-table", type=Path, default=_env_path("HIP_ORB_UID_TABLE"), help="Precomputed 10.8M int64 orb_uid_table.npy")
+    parser.add_argument("--train-base", action="store_true", help="Unfreeze OrbMol-v2 backbone for H-only or joint E+F+H training")
+    parser.add_argument("--base-lr", type=float, default=None, help="Backbone peak LR when --train-base is enabled (default 0.1 * --lr)")
+    parser.add_argument("--hessian-loss-weight", type=float, default=1.0)
+    parser.add_argument("--energy-loss-weight", type=float, default=0.0)
+    parser.add_argument("--forces-loss-weight", type=float, default=0.0)
+    parser.add_argument("--rotational-grad-weight", type=float, default=0.0)
+    parser.add_argument("--base-loss-mode", choices=("orbmol_native", "huber"), default="orbmol_native")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--loader-cache-mib", type=int, default=512)
     parser.add_argument("--loader-open-files", type=int, default=12)
@@ -941,7 +1129,16 @@ def main() -> None:
         from hip_orb.cartesian_tensor_head import CartesianTensorHIPOrb as ModelCls
     else:
         ModelCls = EquivariantHIPOrb
-    extra_arch_kwargs = {"readout_version": args.readout_version} if args.arch == "cartesian" else {}
+    extra_arch_kwargs = (
+        {
+            "readout_version": args.readout_version,
+            "born_huang_basis": args.born_huang_basis,
+            "charge_response_v2": args.charge_response_v2,
+            "num_angular_channels": args.num_angular_channels,
+        }
+        if args.arch == "cartesian"
+        else {}
+    )
     model = ModelCls.pretrained(
         device=str(device),
         precision="float32-high",
@@ -964,24 +1161,44 @@ def main() -> None:
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
-    n_params = sum(p.numel() for p in model.head.parameters() if p.requires_grad)
+    if args.clean_teacher_eckart:
+        model.head.config["clean_teacher_eckart"] = True
+    if args.train_base:
+        model.set_train_base(True)
+    need_ef = bool(
+        args.train_base
+        and (args.energy_loss_weight > 0 or args.forces_loss_weight > 0 or args.rotational_grad_weight > 0)
+    )
+    n_head_params = sum(p.numel() for p in model.head.parameters() if p.requires_grad)
+    n_base_params = sum(p.numel() for p in model.base.parameters() if p.requires_grad)
+    n_params = n_head_params + n_base_params
     if rank == 0:
-        print(f"[EquivariantHIPOrb] Head trainable parameters: {n_params:,} ({n_params/1e6:.2f}M)", flush=True)
+        print(
+            f"[EquivariantHIPOrb] Trainable params: head={n_head_params:,} ({n_head_params/1e6:.2f}M), "
+            f"base={n_base_params:,} ({n_base_params/1e6:.2f}M, train_base={args.train_base}, need_ef={need_ef})",
+            flush=True,
+        )
 
     # Build datasets
     train_ds = OrbMolDataset(
         args.train_index,
-        training_only=True,
+        training_only=not need_ef,
         cache_mode="arrays",
         cache_bytes=args.loader_cache_mib << 20,
         max_open=args.loader_open_files,
     )
-    sel_tr = np.flatnonzero((train_ds.natoms >= args.min_atoms) & (train_ds.natoms <= args.max_atoms))
-    tr_counts = np.diff(train_ds.ptr)[sel_tr]
-    train_ds.paths = [train_ds.paths[i] for i in sel_tr]
-    train_ds.sources = [train_ds.sources[i] for i in sel_tr]
-    train_ds.natoms = train_ds.natoms[sel_tr]
-    train_ds.ptr = np.r_[0, np.cumsum(tr_counts)]
+    allowed_uids = _load_subset_uids(args.subset_manifest, args.subset_key)
+    uid_table = (
+        np.load(args.uid_table, mmap_mode="r")
+        if (allowed_uids is not None and args.uid_table is not None and args.uid_table.exists())
+        else None
+    )
+    train_ds.filter_subset(
+        min_atoms=args.min_atoms,
+        max_atoms=args.max_atoms,
+        allowed_uids=allowed_uids,
+        uid_table=uid_table,
+    )
 
     def _build_sampler():
         plan_path = args.output / "batch_plan.npz"
@@ -1024,13 +1241,9 @@ def main() -> None:
     dft_large36: list[_CachedDFTStructure] = []
 
     if rank == 0:
-        val_ds = OrbMolDataset(args.validation_index, training_only=True, cache_mode="arrays")
-        sel_v = np.flatnonzero((val_ds.natoms >= args.min_atoms) & (val_ds.natoms <= args.max_atoms))
-        v_counts = np.diff(val_ds.ptr)[sel_v]
-        val_ds.paths = [val_ds.paths[i] for i in sel_v]
-        val_ds.sources = [val_ds.sources[i] for i in sel_v]
-        val_ds.natoms = val_ds.natoms[sel_v]
-        val_ds.ptr = np.r_[0, np.cumsum(v_counts)]
+        # Keep teacher validation across the FULL [2, 350] atom domain even when training on a size-truncated subset!
+        val_ds = OrbMolDataset(args.validation_index, training_only=False, cache_mode="arrays")
+        val_ds.filter_subset(min_atoms=2, max_atoms=350)
         print(
             f"[Dataset] Train: {len(train_ds):,} samples ({len(train_ds.paths):,} shards) | "
             f"Val: {len(val_ds):,} samples",
@@ -1077,15 +1290,32 @@ def main() -> None:
             )
 
     fused_ok = device.type == "cuda"
-    optimizer = torch.optim.AdamW(
-        model.head.parameters(),
-        lr=args.lr,
-        betas=(0.9, 0.95),
-        eps=1e-8,
-        weight_decay=0.0,
-        fused=fused_ok,
-    )
+    base_lr = float(args.base_lr) if args.base_lr is not None else float(args.lr) * 0.1
+    if args.train_base:
+        head_params = [p for p in model.head.parameters() if p.requires_grad]
+        base_params = [p for p in model.base.parameters() if p.requires_grad]
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": head_params, "lr": args.lr, "lr_scale": 1.0},
+                {"params": base_params, "lr": base_lr, "lr_scale": base_lr / max(args.lr, 1e-12)},
+            ],
+            lr=args.lr,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            weight_decay=0.0,
+            fused=fused_ok,
+        )
+    else:
+        optimizer = torch.optim.AdamW(
+            [{"params": list(model.head.parameters()), "lr": args.lr, "lr_scale": 1.0}],
+            lr=args.lr,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            weight_decay=0.0,
+            fused=fused_ok,
+        )
     ema = EMAHead(model.head, decay=args.ema_decay) if args.ema_decay > 0 else None
+    base_ema = EMAHead(model.base, decay=args.ema_decay) if (args.train_base and args.ema_decay > 0) else None
 
     start_step = 0
     start_epoch = 0
@@ -1114,9 +1344,13 @@ def main() -> None:
     if resume_path is not None and resume_path.exists():
         ckpt = torch.load(resume_path, map_location=device, weights_only=False)
         model.head.load_state_dict(ckpt["head"], strict=True)
+        if args.train_base and "base" in ckpt:
+            model.base.load_state_dict(ckpt["base"], strict=True)
         optimizer.load_state_dict(ckpt["optimizer"])
         if ema is not None and ckpt.get("ema") is not None:
             ema.load_state_dict(ckpt["ema"], device=device)
+        if base_ema is not None and ckpt.get("base_ema") is not None:
+            base_ema.load_state_dict(ckpt["base_ema"], device=device)
         start_step = int(ckpt.get("step", 0))
         start_epoch = int(ckpt.get("epoch", 0))
         best_dft_rel_frob = float(ckpt.get("best_dft_rel_frob", float("inf")))
@@ -1138,11 +1372,22 @@ def main() -> None:
             return
     elif args.init_weights is not None and args.init_weights.exists():
         ckpt = torch.load(args.init_weights, map_location=device, weights_only=False)
-        state = ckpt["head"] if "head" in ckpt else ckpt
+        state = ckpt.get("head", ckpt) if isinstance(ckpt, dict) else ckpt
         model.head.load_state_dict(state, strict=True)
+        if isinstance(ckpt, dict) and ckpt.get("ema") is not None and "shadow" in ckpt["ema"]:
+            with torch.no_grad():
+                for name, param in model.head.named_parameters():
+                    if name in ckpt["ema"]["shadow"]:
+                        param.copy_(ckpt["ema"]["shadow"][name].to(device=device, dtype=param.dtype))
+            print(f"[Init] Loaded EMA head weights from {args.init_weights} (step={ckpt.get('step')})", flush=True)
+        else:
+            print(f"[Init] Loaded raw head weights from {args.init_weights}", flush=True)
+        if args.train_base and isinstance(ckpt, dict) and "base" in ckpt:
+            model.base.load_state_dict(ckpt["base"], strict=True)
         if ema is not None:
             ema = EMAHead(model.head, decay=args.ema_decay)
-        print(f"[Init] Loaded initial head weights from {args.init_weights}", flush=True)
+        if base_ema is not None:
+            base_ema = EMAHead(model.base, decay=args.ema_decay)
 
     # Calibrate Peter-Weyl SO(3) scalar purity gates once if not yet calibrated
     if not args.no_scalar_gates and not bool(model.head.gates_calibrated.item()):
@@ -1163,7 +1408,9 @@ def main() -> None:
             dist.broadcast(model.head.orb_edge_gate, src=0)
             dist.broadcast(model.head.gates_calibrated, src=0)
 
-    if args.compile_backbone and hasattr(model, "enable_compiled_backbone"):
+    if is_ddp and (args.compile_backbone or args.compile_head):
+        torch._dynamo.config.optimize_ddp = False
+    if args.compile_backbone and not args.train_base and hasattr(model, "enable_compiled_backbone"):
         if rank == 0:
             print("[Compile] Enabling torch.compile(dynamic=True, fullgraph=True) on frozen OrbMol-v2 backbone...", flush=True)
         model.enable_compiled_backbone()
@@ -1199,9 +1446,46 @@ def main() -> None:
     def run_validation_and_checkpoint(cur_step: int, cur_epoch: int, tag: str = "periodic") -> None:
         nonlocal best_dft_rel_frob, best_teacher_rel_frob
         t_v0 = time.perf_counter()
-        ctx = ema.average_parameters(model.head) if ema is not None else contextlib.nullcontext()
-        with ctx:
+        ctx_h = ema.average_parameters(model.head) if ema is not None else contextlib.nullcontext()
+        ctx_b = base_ema.average_parameters(model.base) if base_ema is not None else contextlib.nullcontext()
+        with ctx_h, ctx_b:
             teacher_res = evaluate_teacher_loader(model, teacher_val_loader, device)
+            if args.train_base and teacher_val_loader:
+                # Measure backbone Energy MAE (meV/atom) & Force MAE (meV/A) drift vs OrbMol-v2 teacher labels
+                e_errs, f_errs = [], []
+                was_tr = model.training
+                model.eval()
+                try:
+                    for tb in teacher_val_loader:
+                        if "energy" not in tb or "forces" not in tb:
+                            break
+                        mols_t = []
+                        z_b = tb["atomic_numbers"].numpy()
+                        c_b = tb["coords"].numpy()
+                        q_b = tb["charge"].numpy()
+                        s_b = tb["spin"].numpy()
+                        for zi, ci, qi, si in zip(z_b, c_b, q_b, s_b, strict=True):
+                            mols_t.append(Atoms(numbers=zi, positions=ci, info={"charge": int(qi), "spin": int(si)}))
+                        g_t = refresh_message_vectors(
+                            canonical_message_graph(model.adapter.from_ase_atoms_list(mols_t, device=device))
+                        )
+                        with torch.enable_grad():
+                            ef_t = model.base(g_t)
+                        e_pred = ef_t[model.base.energy_name].detach().double().cpu().reshape(-1)
+                        e_ref = model.base.heads[model.base.energy_name].reference(g_t.atomic_numbers, g_t.n_node).detach().double().cpu().reshape(-1)
+                        e_tot = e_pred + e_ref
+                        e_tgt = tb["energy"].double().reshape(-1)
+                        n_at = float(z_b.shape[1])
+                        e_errs.extend(((e_tot - e_tgt).abs() * 1000.0 / n_at).tolist())
+                        f_pred = ef_t[model.base.grad_forces_name].detach().double().cpu().reshape(-1, 3)
+                        f_tgt = tb["forces"].double().reshape(-1, 3)
+                        f_errs.append(float((f_pred - f_tgt).abs().mean().item() * 1000.0))
+                finally:
+                    if was_tr:
+                        model.train()
+                if e_errs:
+                    teacher_res["energy_drift_mae_mev_per_atom"] = float(np.mean(e_errs))
+                    teacher_res["forces_drift_mae_mev_per_ang"] = float(np.mean(f_errs))
             dft_dev_res = evaluate_dft_cohort(model, dft_dev895, device) if dft_dev895 else {}
             dft_hold_res = evaluate_dft_cohort(model, dft_holdout, device) if dft_holdout else {}
             dft_lg_res = (
@@ -1289,6 +1573,7 @@ def main() -> None:
                 epoch=cur_epoch,
                 best_dft_rel_frob=best_dft_rel_frob,
                 best_teacher_rel_frob=best_teacher_rel_frob,
+                base_ema=base_ema,
                 extra={"validation": record},
             )
         if math.isfinite(d_sel) and d_sel > 0 and d_sel < best_dft_rel_frob:
@@ -1302,6 +1587,7 @@ def main() -> None:
                 epoch=cur_epoch,
                 best_dft_rel_frob=best_dft_rel_frob,
                 best_teacher_rel_frob=best_teacher_rel_frob,
+                base_ema=base_ema,
                 extra={"validation": record},
             )
         save_eq_checkpoint(
@@ -1313,6 +1599,7 @@ def main() -> None:
             epoch=cur_epoch,
             best_dft_rel_frob=best_dft_rel_frob,
             best_teacher_rel_frob=best_teacher_rel_frob,
+            base_ema=base_ema,
             extra={"validation": record},
         )
         _write_stage1_status(cur_step, cur_epoch)
@@ -1326,6 +1613,7 @@ def main() -> None:
                 epoch=cur_epoch,
                 best_dft_rel_frob=best_dft_rel_frob,
                 best_teacher_rel_frob=best_teacher_rel_frob,
+                base_ema=base_ema,
                 extra={"validation": record},
             )
 
@@ -1371,7 +1659,7 @@ def main() -> None:
                 step, args.lr, args.max_steps, args.warmup_steps, min_lr_ratio=args.min_lr_ratio
             )
             for pg in optimizer.param_groups:
-                pg["lr"] = lr_now
+                pg["lr"] = lr_now * float(pg.get("lr_scale", 1.0))
 
             terms, n_mols, n_atoms = packed_eq_step(
                 model,
@@ -1385,6 +1673,13 @@ def main() -> None:
                 lambda_hvp=args.lambda_hvp,
                 grad_clip=args.grad_clip,
                 head_runner=head_runner,
+                base_ema=base_ema,
+                hessian_loss_weight=args.hessian_loss_weight,
+                energy_loss_weight=args.energy_loss_weight,
+                forces_loss_weight=args.forces_loss_weight,
+                rotational_grad_weight=args.rotational_grad_weight,
+                base_loss_mode=args.base_loss_mode,
+                clean_teacher_eckart=args.clean_teacher_eckart,
             )
 
             for k, v in terms.items():
@@ -1401,7 +1696,7 @@ def main() -> None:
                     dt = max(time.perf_counter() - t_win, 1e-6)
                     ms_per_step = 1000.0 * dt / max(1, win_count)
                     mols_per_s = (win_mols * world_size) / dt
-                    avg = {k: val / max(1, win_count) for k, val in zip(t_keys, t_vals)}
+                    avg = {k: val / max(1, win_count) for k, val in zip(t_keys, t_vals, strict=True)}
                     if not math.isfinite(avg.get("loss", 0.0)) or avg.get("loss", 0.0) <= 0.0:
                         raise FloatingPointError(f"Non-finite average training loss at step {step}: {avg}")
                     log_row = {
@@ -1457,6 +1752,7 @@ def main() -> None:
                         epoch=epoch,
                         best_dft_rel_frob=best_dft_rel_frob,
                         best_teacher_rel_frob=best_teacher_rel_frob,
+                        base_ema=base_ema,
                     )
                     _write_stage1_status(step, epoch)
                     print(
@@ -1489,6 +1785,7 @@ def main() -> None:
                             epoch=epoch,
                             best_dft_rel_frob=best_dft_rel_frob,
                             best_teacher_rel_frob=best_teacher_rel_frob,
+                            base_ema=base_ema,
                         )
                         _write_stage1_status(step, epoch)
                     if is_ddp:

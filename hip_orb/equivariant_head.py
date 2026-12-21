@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import torch
 from torch import nn
@@ -1258,9 +1259,18 @@ class EquivariantHIPOrb(nn.Module):
             self.head.config["pure_geometry_only"] = True
         self.head.to(next(base.parameters()))
 
+    def set_train_base(self, enabled: bool = True):
+        """Enable or disable end-to-end gradient flow through the OrbMol-v2 base model."""
+        self._train_base = bool(enabled)
+        self.base.requires_grad_(self._train_base)
+        if not self._train_base:
+            self.base.eval()
+        return self
+
     def train(self, mode: bool = True):
         super().train(mode)
-        self.base.eval()
+        if not getattr(self, "_train_base", False):
+            self.base.eval()
         return self
 
     def enable_compiled_backbone(self) -> None:
@@ -1332,10 +1342,12 @@ class EquivariantHIPOrb(nn.Module):
             packed_layout: dict | None = None
 
         k_layers = self.head.num_orb_layers
+        train_base = bool(getattr(self, "_train_base", False)) and torch.is_grad_enabled()
         compiled_fn = getattr(self, "_compiled_gns_last_k", None)
-        use_compiled = compiled_fn is not None and bool(torch.backends.cuda.matmul.allow_tf32)
+        use_compiled = (not train_base) and compiled_fn is not None and bool(torch.backends.cuda.matmul.allow_tf32)
+        grad_ctx = contextlib.nullcontext() if train_base else torch.no_grad()
 
-        with torch.no_grad():
+        with grad_ctx:
             if use_compiled:
                 cap_tup, edges_final, nodes_final = compiled_fn(graph)
                 captured = [x.detach() for x in cap_tup]
@@ -1364,16 +1376,17 @@ class EquivariantHIPOrb(nn.Module):
                         cond_edges=cond_edges,
                     )
                     if idx >= n_stacks - k_layers:
-                        captured.append(nodes.detach())
-                nodes_final = nodes.detach()
-                edges_final = edges.detach()
+                        captured.append(nodes if train_base else nodes.detach())
+                nodes_final = nodes if train_base else nodes.detach()
+                edges_final = edges if train_base else edges.detach()
 
             q_lat = self.base.heads["latent_charges"](nodes_final, graph)
             ehead = self.base.heads[self.base.energy_name]
-            e_atom = ehead.normalizer.inverse(
+            e_atom_raw = ehead.normalizer.inverse(
                 ehead.mlp(torch.cat((nodes_final, q_lat), dim=-1)).squeeze(-1)
-            ).detach()
-            charges = q_lat.reshape(-1).detach()
+            )
+            e_atom = e_atom_raw if train_base else e_atom_raw.detach()
+            charges = q_lat.reshape(-1) if train_base else q_lat.reshape(-1).detach()
 
         if self.pure_geometry_only:
             captured = [torch.zeros_like(x) for x in captured]

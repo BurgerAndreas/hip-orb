@@ -48,7 +48,12 @@ def load_eq_checkpoint(ckpt_path: Path, weights_path: Path, device: str = "cuda"
     if hc.get("head_type") == "cartesian_tensor_o3":
         from hip_orb.cartesian_tensor_head import CartesianTensorHIPOrb as ModelCls
 
-        extra_hc = {"readout_version": int(hc.get("readout_version", 1))}
+        extra_hc = {
+            "readout_version": int(hc.get("readout_version", 1)),
+            "born_huang_basis": bool(hc.get("born_huang_basis", False)),
+            "charge_response_v2": bool(hc.get("charge_response_v2", False)),
+            "num_angular_channels": int(hc.get("num_angular_channels", 8)),
+        }
     else:
         ModelCls = EquivariantHIPOrb
         extra_hc = {}
@@ -79,6 +84,13 @@ def load_eq_checkpoint(ckpt_path: Path, weights_path: Path, device: str = "cuda"
             for name, param in model.head.named_parameters():
                 if name in ckpt["ema"]["shadow"]:
                     param.copy_(ckpt["ema"]["shadow"][name].to(device=device, dtype=param.dtype))
+    if ckpt.get("base") is not None:
+        model.base.load_state_dict(ckpt["base"], strict=True)
+        if ckpt.get("base_ema") is not None and "shadow" in ckpt["base_ema"]:
+            with torch.no_grad():
+                for name, param in model.base.named_parameters():
+                    if name in ckpt["base_ema"]["shadow"]:
+                        param.copy_(ckpt["base_ema"]["shadow"][name].to(device=device, dtype=param.dtype))
     model.eval()
     return model, int(ckpt.get("step", 0))
 

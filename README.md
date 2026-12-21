@@ -1,16 +1,56 @@
 # HIP–OrbMol
 
-This fork adds Hessian readouts to frozen OrbMol-v2 v0.7.0, using a 12 Å smooth-envelope residual graph with structural acoustic sum rules and an all-pair analytical fixed-charge Coulomb Hessian.
+This fork adds an $O(3)$-equivariant Pure-Cartesian Hessian readout (`CartesianTensorHIPOrb`, Readout V2, $C=256$, 22.7M trainable parameters) to frozen OrbMol-v2 v0.7.0, with 3 rank-$\le 2$ Cartesian message blocks (7 Å), undirected parity-split Readout V2 (12 Å), analytical ZBL + damped Coulomb + 6 Å charge-flux polarization Hessians, structural acoustic sum rules (ASR), and optional 6-step PCG `RigidProjection`.
 See [HIP.md](HIP.md) for details.
 
 ## OMol25 Frozen-Backbone Checkpoints (OrbMol-v2)
 
-The OMol25 checkpoints are hosted in [`andreasburger/hip`](https://huggingface.co/andreasburger/hip/tree/main/hip-orb/omol25) and preserve exact OrbMol-v2 energies and forces (zero energy/force drift):
+The OMol25 Pure-Cartesian V2 (300k) checkpoints are hosted in [`andreasburger/hip`](https://huggingface.co/andreasburger/hip/tree/main/hip-orb/omol25) and preserve exact OrbMol-v2 energies and forces (zero energy/force drift):
 
 | Model | Description | Hugging Face path |
 |---|---|---|
-| **HIP-Orb-DFT** *(Recommended default)* | Phase 3 (2M) + 1k replay-anchored $\omega$B97M-D4 DFT fine-tuned | `hip-orb/omol25/hip-orb-dft/head.pt` |
-| **HIP-Orb** | Pure Phase 3 (2M) OrbMol-v2 autograd Hessian surrogate (no DFT fine-tuning) | `hip-orb/omol25/hip-orb/head.pt` |
+| **HIP-Orb-DFT** *(Recommended default)* | Pure-Cartesian Readout V2 (300k) + Stage-2 spectral $\omega$B97M-D4 DFT fine-tuned (`rw012_eig135`) + `RigidProjection` | `hip-orb/omol25/hip-orb-dft/head.pt` |
+| **HIP-Orb** | Pure-Cartesian Readout V2 (300k) Stage-1 OrbMol-v2 autograd Hessian surrogate (no DFT fine-tuning, EMA) | `hip-orb/omol25/hip-orb/head.pt` |
+
+### Quickstart (Inference)
+
+```python
+import torch
+from huggingface_hub import hf_hub_download
+from hip_orb.cartesian_tensor_head import CartesianTensorHIPOrb
+from hip_orb.rigid_projection import RigidProjection
+
+head_path = hf_hub_download("andreasburger/hip", "hip-orb/omol25/hip-orb-dft/head.pt")
+saved = torch.load(head_path, map_location="cpu", weights_only=False)
+cfg = saved["head_config"]
+
+model = CartesianTensorHIPOrb.pretrained(
+    device="cuda",
+    precision="float32-highest",  # or "float32-high" for faster throughput
+    channels=cfg["channels"],
+    num_layers=cfg["num_layers"],
+    msg_cutoff=cfg["msg_cutoff"],
+    readout_cutoff=cfg["cutoff"],
+    decay_scale=cfg["decay_scale"],
+    charge_flux_cutoff=cfg["charge_flux_cutoff"],
+    use_charge_flux=cfg["use_charge_flux"],
+    use_zbl=cfg["use_zbl"],
+    num_orb_layers=cfg["num_orb_layers"],
+    readout_hidden=cfg["readout_hidden"],
+    readout_version=cfg.get("readout_version", 2),
+)
+model.head.load_state_dict(saved["head"], strict=True)
+model.eval().requires_grad_(False)
+projector = RigidProjection(saved["table"], steps=6).to("cuda").eval()
+```
+
+Or use [`HIPO`](https://github.com/BurgerAndreas/HIPO) for batched GPU geometry optimization, NEB, P-RFO transition-state search, and IRC:
+
+```python
+import hipo
+
+backend = hipo.HIPOrbBackend.from_pretrained(device="cuda")  # auto-downloads hip-orb-dft + RigidProjection
+```
 
 ## Train the Hessian head
 

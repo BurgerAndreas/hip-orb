@@ -27,6 +27,12 @@ from hip_orb.cartesian_kernels import (
 )
 from hip_orb.coulomb import fixed_charge_blocks
 from hip_orb.equivariant_head import RadialBesselInvR, poly_envelope
+from hip_orb.packed_training import atomic_mass_table
+from hip_orb.v3_physics import (
+    born_huang_assemble_blocks,
+    project_packed_blocks_eckart,
+    sparse_local_charge_flux_hessian_blocks,
+)
 from hip_orb.zbl import zbl_pair_blocks
 
 
@@ -355,12 +361,19 @@ class CartesianPairReadoutV2(nn.Module):
         cond_odd_dim: int,
         hidden: int = 512,
         predict_charge_flux: bool = True,
+        charge_response_v2: bool = False,
+        born_huang_basis: bool = False,
+        num_angular_channels: int = 8,
     ):
         super().__init__()
         self.channels = int(channels)
         self.predict_charge_flux = bool(predict_charge_flux)
+        self.charge_response_v2 = bool(charge_response_v2)
+        self.born_huang_basis = bool(born_huang_basis)
+        self.num_angular_channels = int(num_angular_channels) if self.born_huang_basis else 0
         self.b_scale = 1.0 / math.sqrt(12.0 * channels)
         self.q_scale = 1.0 / math.sqrt(4.0 * channels)
+        self.q2_scale = 1.0 / math.sqrt(5.0 * channels)
 
         self.norm = CartesianEquivariantRMSNorm(channels)
         self.read_lin = CartesianEquivariantLinear(channels, channels)
@@ -390,6 +403,22 @@ class CartesianPairReadoutV2(nn.Module):
         self.out_sym = nn.Linear(hidden, 2 + 5 * channels)
         self.out_asym = nn.Linear(hidden, 7 * channels)
         self.out_cf = nn.Linear(hidden, 1 + 4 * channels) if self.predict_charge_flux else None
+        # Complete 2nd-order charge curvature Theta_{ij} = nabla^2 tau_{ij} (strictly swap-odd -> bias=False)
+        self.out_q2 = (
+            nn.Linear(hidden, 2 + 5 * channels, bias=False)
+            if (self.predict_charge_flux and self.charge_response_v2)
+            else None
+        )
+        # Explicit 3-body cross-bond angular spring channels for Born-Huang torque-free basis
+        if self.born_huang_basis and self.num_angular_channels > 0:
+            m_ang = self.num_angular_channels
+            self.ang_node_lin = CartesianEquivariantLinear(channels, m_ang)
+            self.out_ang = nn.Linear(hidden, 5 * m_ang)
+            self.ang_stiff = nn.Linear(channels, m_ang)
+        else:
+            self.ang_node_lin = None
+            self.out_ang = None
+            self.ang_stiff = None
 
         with torch.no_grad():
             self.cond_even_mlp[-1].weight.mul_(0.2)
@@ -403,6 +432,13 @@ class CartesianPairReadoutV2(nn.Module):
             if self.out_cf is not None:
                 self.out_cf.weight.zero_()
                 self.out_cf.bias.zero_()
+            if self.out_q2 is not None:
+                self.out_q2.weight.zero_()
+            if self.out_ang is not None and self.ang_stiff is not None:
+                self.out_ang.weight.mul_(0.2)
+                self.out_ang.bias.zero_()
+                self.ang_stiff.weight.zero_()
+                self.ang_stiff.bias.zero_()
 
     def project_nodes(self, h: torch.Tensor) -> torch.Tensor:
         return self.read_lin(self.norm(h))
@@ -414,7 +450,6 @@ class CartesianPairReadoutV2(nn.Module):
         cond_even: torch.Tensor,
         cond_odd: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        p = inv_even.shape[0]
         c_bias, c_gate = self.cond_even_mlp(cond_even).chunk(2, dim=-1)
         c_odd = self.cond_odd_proj(self.cond_odd_norm(cond_odd))
 
@@ -424,7 +459,7 @@ class CartesianPairReadoutV2(nn.Module):
 
         z_both = F.silu(torch.cat((h_plus + h_minus, h_plus - h_minus), dim=0))
         z_both = z_both + self.mid_mlp(z_both)
-        z_ij, z_ji = z_both.split(p, dim=0)
+        z_ij, z_ji = z_both.chunk(2, dim=0)
         z_plus = 0.5 * (z_ij + z_ji)
 
         raw_sym = self.out_sym(z_plus)
@@ -432,9 +467,71 @@ class CartesianPairReadoutV2(nn.Module):
         w_sym = raw_sym[:, 2:]
 
         w_asym = self.out_asym(z_both)
-        w_a, w_b = w_asym.split(p, dim=0)
+        w_a, w_b = w_asym.chunk(2, dim=0)
         w_block = torch.cat((w_sym, w_a, w_b), dim=-1)
         return direct, w_block, z_ij, z_ji
+
+    def compute_angular_node_state(
+        self, hp: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Compute low-rank (N, 12, M_ang) node tensors and (N, M_ang) signed angular stiffnesses."""
+        if self.ang_node_lin is None or self.ang_stiff is None:
+            return None, None
+        h_ang = self.ang_node_lin(hp)
+        tr_hp = (hp[:, 0, :] + hp[:, 4, :] + hp[:, 8, :]) * (1.0 / 3.0)
+        lam = self.ang_stiff(tr_hp).float()
+        return h_ang, lam
+
+    def eval_angular_edges(
+        self,
+        h_ang: torch.Tensor,
+        z_ij_sub: torch.Tensor,
+        z_ji_sub: torch.Tensor,
+        si: torch.Tensor,
+        sj: torch.Tensor,
+        sr: torch.Tensor,
+        su: torch.Tensor,
+        star_cutoff: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build O(3)-equivariant 3-body angular coupling vectors (g_ij, g_ji) in (P_star, 3, M_ang)."""
+        assert self.out_ang is not None
+        p_s = int(si.numel())
+        m_ang = self.num_angular_channels
+        if p_s == 0:
+            z_e = h_ang.new_zeros((0, 3, m_ang), dtype=torch.float32)
+            return z_e, z_e
+
+        raw_both = self.out_ang(torch.cat((z_ij_sub, z_ji_sub), dim=0)).float()  # (2*P_s, 5*M_ang)
+        raw_ij, raw_ji = raw_both.split(p_s, dim=0)
+
+        ha_i = h_ang[si].float()  # (P_s, 12, M_ang)
+        ha_j = h_ang[sj].float()
+        xi = ha_i[:, :9, :].permute(0, 2, 1).reshape(p_s, m_ang, 3, 3)
+        xj = ha_j[:, :9, :].permute(0, 2, 1).reshape(p_s, m_ang, 3, 3)
+        pi = ha_i[:, 9:12, :]  # (P_s, 3, M_ang)
+        pj = ha_j[:, 9:12, :]
+        u32 = su.float()  # (P_s, 3)
+
+        # Matrix-vector contractions X_i u and X_j u in (P_s, 3, M_ang)
+        xi_u = torch.matmul(xi, u32[:, None, :, None]).squeeze(-1).permute(0, 2, 1)
+        xj_u = torch.matmul(xj, u32[:, None, :, None]).squeeze(-1).permute(0, 2, 1)
+        w_s = poly_envelope(sr.float(), float(star_cutoff))[:, None, None]
+
+        def _combine(raw_w: torch.Tensor, u_dir: torch.Tensor, xa_u: torch.Tensor, xb_u: torch.Tensor, pa: torch.Tensor, pb: torch.Tensor) -> torch.Tensor:
+            cu, cxa, cxb, cpa, cpb = raw_w.split(m_ang, dim=-1)  # each (P_s, M_ang)
+            vec = (
+                u_dir[:, :, None] * cu[:, None, :]
+                + xa_u * cxa[:, None, :]
+                + xb_u * cxb[:, None, :]
+                + pa * cpa[:, None, :]
+                + pb * cpb[:, None, :]
+            )
+            return vec * w_s
+
+        # Note: for reverse direction (j -> i), unit vector is -u32 so Xa (-u) = -xj_u, Xb (-u) = -xi_u
+        g_ij = _combine(raw_ij, u32, xi_u, xj_u, pi, pj)
+        g_ji = _combine(raw_ji, -u32, -xj_u, -xi_u, pj, pi)
+        return g_ij, g_ji
 
     def forward_projected_undirected(
         self,
@@ -449,9 +546,13 @@ class CartesianPairReadoutV2(nn.Module):
         *,
         cf_cutoff: float,
         n_atoms: int,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None]:
+        star_cutoff: float | None = None,
+        h_ang: torch.Tensor | None = None,
+    ):
         p = int(pair_i.numel())
         if p == 0:
+            if self.born_huang_basis:
+                return hp.new_zeros((0, 3, 3), dtype=torch.float32), None, None
             return hp.new_zeros((0, 3, 3), dtype=torch.float32), None
 
         inv_even, inv_odd = cartesian_undir_pair_invariants_v2(hp, pair_i, pair_j, pair_u, read_csr)
@@ -481,7 +582,9 @@ class CartesianPairReadoutV2(nn.Module):
                     if torch.is_grad_enabled()
                     else _empty_csr(hp.device, n_atoms)
                 )
-                raw_cf = self.out_cf(torch.cat((z_ij[cf_idx], z_ji[cf_idx]), dim=0))
+                z_cf_ij = z_ij[cf_idx]
+                z_cf_ji = z_ji[cf_idx]
+                raw_cf = self.out_cf(torch.cat((z_cf_ij, z_cf_ji), dim=0))
                 raw_cf_ij, raw_cf_ji = raw_cf.split(p_cf, dim=0)
                 d_cf_ij = raw_cf_ij[:, 0:1].float()
                 d_cf_ji = raw_cf_ji[:, 0:1].float()
@@ -490,13 +593,64 @@ class CartesianPairReadoutV2(nn.Module):
                 u_cf32 = cf_u.float()
                 q_ij = q_ij * self.q_scale + d_cf_ij * u_cf32
                 q_ji = q_ji * self.q_scale - d_cf_ji * u_cf32
-                cf_env = poly_envelope(cf_r.float(), cf_cutoff)[:, None]
-                cf_data = (
-                    torch.cat((cf_i, cf_j), dim=0),
-                    torch.cat((cf_j, cf_i), dim=0),
-                    torch.cat((q_ij * cf_env, q_ji * cf_env), dim=0),
+                cf_env = poly_envelope(cf_r.float(), cf_cutoff)
+                q_ij_env = q_ij * cf_env[:, None]
+                q_ji_env = q_ji * cf_env[:, None]
+
+                if self.charge_response_v2:
+                    theta_q2 = None
+                    if self.out_q2 is not None:
+                        from hip_orb.v3_physics import contract_q2_symmetric_blocks
+
+                        z_minus_cf = 0.5 * (z_cf_ij - z_cf_ji)
+                        raw_q2 = self.out_q2(z_minus_cf)
+                        theta_raw = contract_q2_symmetric_blocks(
+                            hp, cf_i, cf_j, cf_u, raw_q2, self.q2_scale
+                        )
+                        theta_q2 = theta_raw * cf_env[:, None, None]
+                    cf_data = {
+                        "cf_idx": cf_idx,
+                        "cf_i": cf_i,
+                        "cf_j": cf_j,
+                        "q_ij": q_ij_env,
+                        "q_ji": q_ji_env,
+                        "theta_q2": theta_q2,
+                    }
+                else:
+                    cf_data = (
+                        torch.cat((cf_i, cf_j), dim=0),
+                        torch.cat((cf_j, cf_i), dim=0),
+                        torch.cat((q_ij_env, q_ji_env), dim=0),
+                    )
+            elif torch.is_grad_enabled():
+                # Ensure DDP(find_unused_parameters=False) sees zero grad rather than None on degenerate batches
+                zero_touch = 0.0 * sum(p_t.sum() for p_t in self.out_cf.parameters())
+                if self.out_q2 is not None:
+                    zero_touch = zero_touch + 0.0 * sum(p_t.sum() for p_t in self.out_q2.parameters())
+                b_mat = b_mat + zero_touch.float()
+
+        if not self.born_huang_basis:
+            return b_mat, cf_data
+
+        ang_data = None
+        if self.out_ang is not None and h_ang is not None and star_cutoff is not None:
+            star_sub = torch.nonzero(pair_r < float(star_cutoff), as_tuple=False).reshape(-1)
+            if star_sub.numel() > 0:
+                g_ij, g_ji = self.eval_angular_edges(
+                    h_ang,
+                    z_ij[star_sub],
+                    z_ji[star_sub],
+                    pair_i[star_sub],
+                    pair_j[star_sub],
+                    pair_r[star_sub],
+                    pair_u[star_sub],
+                    float(star_cutoff),
                 )
-        return b_mat, cf_data
+                ang_data = (star_sub, g_ij, g_ji)
+            elif torch.is_grad_enabled():
+                z_ang = 0.0 * sum(p_t.sum() for p_t in self.out_ang.parameters())
+                b_mat = b_mat + z_ang.float()
+        return b_mat, cf_data, ang_data
 
     def forward(
         self,
@@ -510,9 +664,24 @@ class CartesianPairReadoutV2(nn.Module):
         read_csr: BidirectionalCSR,
         *,
         cf_cutoff: float,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None]:
+        star_cutoff: float | None = None,
+    ):
         hp = self.project_nodes(h)
-        return self.forward_projected_undirected(
+        if not self.born_huang_basis:
+            return self.forward_projected_undirected(
+                hp,
+                pair_i,
+                pair_j,
+                pair_r,
+                pair_u,
+                cond_even,
+                cond_odd,
+                read_csr,
+                cf_cutoff=cf_cutoff,
+                n_atoms=int(h.shape[0]),
+            )
+        h_ang, ang_lam = self.compute_angular_node_state(hp)
+        b_mat, cf_data, ang_data = self.forward_projected_undirected(
             hp,
             pair_i,
             pair_j,
@@ -523,7 +692,17 @@ class CartesianPairReadoutV2(nn.Module):
             read_csr,
             cf_cutoff=cf_cutoff,
             n_atoms=int(h.shape[0]),
+            star_cutoff=star_cutoff,
+            h_ang=h_ang,
         )
+        if ang_data is not None and ang_lam is not None:
+            ang_pack = (ang_data[0], ang_data[1], ang_data[2], ang_lam)
+        elif ang_lam is not None and torch.is_grad_enabled():
+            b_mat = b_mat + 0.0 * ang_lam.sum() + (0.0 * h_ang.sum() if h_ang is not None else 0.0)
+            ang_pack = None
+        else:
+            ang_pack = None
+        return b_mat, cf_data, ang_pack
 
 
 class CartesianTensorHIPHead(nn.Module):
@@ -544,6 +723,9 @@ class CartesianTensorHIPHead(nn.Module):
         readout_hidden: int = 384,
         use_bf16_gemms: bool = False,
         readout_version: int = 1,
+        born_huang_basis: bool = False,
+        charge_response_v2: bool = False,
+        num_angular_channels: int = 8,
     ):
         super().__init__()
         self.orb_latent_dim = int(orb_latent_dim)
@@ -558,6 +740,11 @@ class CartesianTensorHIPHead(nn.Module):
         self.num_orb_layers = int(num_orb_layers)
         self.use_bf16_gemms = bool(use_bf16_gemms)
         self.readout_version = int(readout_version)
+        self.born_huang_basis = bool(born_huang_basis)
+        self.charge_response_v2 = bool(charge_response_v2)
+        self.num_angular_channels = int(num_angular_channels)
+        if (self.born_huang_basis or self.charge_response_v2) and self.readout_version != 2:
+            raise ValueError("born_huang_basis and charge_response_v2 require readout_version == 2")
         self.translation_projection = False
 
         self.config = {
@@ -576,6 +763,11 @@ class CartesianTensorHIPHead(nn.Module):
             "readout_version": self.readout_version,
             "structural_asr": True,
         }
+        if self.born_huang_basis:
+            self.config["born_huang_basis"] = True
+            self.config["num_angular_channels"] = self.num_angular_channels
+        if self.charge_response_v2:
+            self.config["charge_response_v2"] = True
 
         self.register_buffer("orb_node_gates", torch.ones(self.num_orb_layers, self.orb_latent_dim))
         self.register_buffer("orb_edge_gate", torch.ones(self.orb_latent_dim))
@@ -613,6 +805,9 @@ class CartesianTensorHIPHead(nn.Module):
                 cond_odd_dim=cond_odd_dim,
                 hidden=readout_hidden,
                 predict_charge_flux=self.use_charge_flux,
+                charge_response_v2=self.charge_response_v2,
+                born_huang_basis=self.born_huang_basis,
+                num_angular_channels=self.num_angular_channels,
             )
         else:
             read_cond_dim = self.read_radial.out_dim + 64 * 4 + 5
@@ -829,6 +1024,7 @@ class CartesianTensorHIPHead(nn.Module):
         use_bf16 = bool(self.use_bf16_gemms and device.type == "cuda" and dtype == torch.float32)
 
         if self.readout_version == 2:
+            star_cutoff = max(self.msg_cutoff, self.charge_flux_cutoff)
             read_csr = (
                 build_bidirectional_csr(ir, jr, n_atoms)
                 if (n_read_u > 0 and torch.is_grad_enabled())
@@ -860,55 +1056,130 @@ class CartesianTensorHIPHead(nn.Module):
                 for block in self.blocks:
                     h_work = block(h_work, m_src, m_dst, m_u, m_cond, m_env, msg_csr)
                 if n_read_u > 0:
-                    b_undir, cf_data = self.pair_readout(
-                        h_work,
-                        ir,
-                        jr,
-                        dr,
-                        ur,
-                        cond_even,
-                        cond_odd,
-                        read_csr,
-                        cf_cutoff=self.charge_flux_cutoff,
-                    )
+                    if self.born_huang_basis:
+                        b_undir, cf_data, ang_pack = self.pair_readout(
+                            h_work,
+                            ir,
+                            jr,
+                            dr,
+                            ur,
+                            cond_even,
+                            cond_odd,
+                            read_csr,
+                            cf_cutoff=self.charge_flux_cutoff,
+                            star_cutoff=star_cutoff,
+                        )
+                    else:
+                        b_undir, cf_data = self.pair_readout(
+                            h_work,
+                            ir,
+                            jr,
+                            dr,
+                            ur,
+                            cond_even,
+                            cond_odd,
+                            read_csr,
+                            cf_cutoff=self.charge_flux_cutoff,
+                        )
+                        ang_pack = None
                 else:
                     b_undir = None
                     cf_data = None
+                    ang_pack = None
 
             if n_read_u > 0:
                 w_phys_u = (1.0 / (1.0 + (dr / self.decay_scale).pow(3))) * poly_envelope(
                     dr, self.readout_cutoff
                 )
                 active_blocks = b_undir.to(dtype) * w_phys_u[:, None, None]
+                if (
+                    self.use_charge_flux
+                    and self.charge_response_v2
+                    and isinstance(cf_data, dict)
+                    and cf_data["theta_q2"] is not None
+                ):
+                    q2_blocks = (
+                        phi_c[cf_data["cf_i"]] - phi_c[cf_data["cf_j"]]
+                    )[:, None, None] * cf_data["theta_q2"].to(dtype)
+                    active_blocks = active_blocks.index_add(0, cf_data["cf_idx"], q2_blocks)
             else:
                 active_blocks = features.positions.new_zeros((0, 3, 3))
                 cf_data = None
+                ang_pack = None
 
-            row_sum = features.positions.new_zeros((n_atoms, 3, 3))
-            if n_read_u > 0:
-                row_sum.index_add_(0, ir, active_blocks)
-                row_sum.index_add_(0, jr, active_blocks.transpose(-1, -2))
-            diagonal = -0.5 * (row_sum + row_sum.transpose(-1, -2))
-
-            blocks = features.positions.new_zeros((i_all.numel(), 3, 3))
-            if n_read_u > 0:
-                blocks.index_copy_(0, read_idx, active_blocks)
-
-            if self.use_charge_flux and cf_data is not None:
-                cf_src_v2, cf_dst_v2, cf_vec_v2 = cf_data
-                pol_off, pol_diag = self._charge_flux_hessian_blocks(
+            if self.born_huang_basis:
+                b_sym = 0.5 * (active_blocks + active_blocks.transpose(-1, -2))
+                ang_g_ij = ang_pack[1].to(dtype) if ang_pack is not None else None
+                ang_g_ji = ang_pack[2].to(dtype) if ang_pack is not None else None
+                ang_lam = ang_pack[3].to(dtype) if ang_pack is not None else None
+                blocks, diagonal, star_geom, star_sub = born_huang_assemble_blocks(
                     features.positions,
-                    charges,
                     sizes,
                     node_owner,
                     i_all,
                     j_all,
-                    cf_src_v2,
-                    cf_dst_v2,
-                    cf_vec_v2.to(dtype),
-                    features.constant,
+                    ir,
+                    jr,
+                    dr,
+                    ur,
+                    b_sym,
+                    star_cutoff,
+                    ang_g_ij=ang_g_ij,
+                    ang_g_ji=ang_g_ji,
+                    ang_lambda=ang_lam,
                     sizes_gpu=sizes_gpu,
                 )
+            else:
+                star_geom = None
+                star_sub = None
+                row_sum = features.positions.new_zeros((n_atoms, 3, 3))
+                if n_read_u > 0:
+                    row_sum.index_add_(0, ir, active_blocks)
+                    row_sum.index_add_(0, jr, active_blocks.transpose(-1, -2))
+                diagonal = -0.5 * (row_sum + row_sum.transpose(-1, -2))
+
+                blocks = features.positions.new_zeros((i_all.numel(), 3, 3))
+                if n_read_u > 0:
+                    blocks.index_copy_(0, read_idx, active_blocks)
+
+            if self.use_charge_flux and cf_data is not None:
+                if self.charge_response_v2 and isinstance(cf_data, dict):
+                    cf_in_star = (
+                        torch.searchsorted(star_sub, cf_data["cf_idx"])
+                        if (self.born_huang_basis and star_sub is not None and star_sub.numel() > 0)
+                        else None
+                    )
+                    pol_off, pol_diag = sparse_local_charge_flux_hessian_blocks(
+                        features.positions,
+                        charges,
+                        sizes,
+                        node_owner,
+                        i_all,
+                        j_all,
+                        cf_data["cf_i"],
+                        cf_data["cf_j"],
+                        cf_data["q_ij"].to(dtype),
+                        cf_data["q_ji"].to(dtype),
+                        features.constant,
+                        star_geom=star_geom if self.born_huang_basis else None,
+                        cf_in_star_idx=cf_in_star,
+                        sizes_gpu=sizes_gpu,
+                    )
+                else:
+                    cf_src_v2, cf_dst_v2, cf_vec_v2 = cf_data
+                    pol_off, pol_diag = self._charge_flux_hessian_blocks(
+                        features.positions,
+                        charges,
+                        sizes,
+                        node_owner,
+                        i_all,
+                        j_all,
+                        cf_src_v2,
+                        cf_dst_v2,
+                        cf_vec_v2.to(dtype),
+                        features.constant,
+                        sizes_gpu=sizes_gpu,
+                    )
                 blocks = blocks + pol_off
                 diagonal = diagonal + pol_diag
         else:
@@ -999,11 +1270,9 @@ class CartesianTensorHIPHead(nn.Module):
 
         # 6. Analytical Fixed-Charge Coulomb + ZBL
         if not residual_only:
-            coul_off, coul_diag = fixed_charge_blocks(
+            phys_off, phys_diag = fixed_charge_blocks(
                 features.positions, charges, i_all, j_all, features.constant, features.sigma
             )
-            blocks = blocks + coul_off
-            diagonal = diagonal + coul_diag
 
             if self.use_zbl and features.zbl_module is not None:
                 zbl_off, zbl_diag = zbl_pair_blocks(
@@ -1015,8 +1284,23 @@ class CartesianTensorHIPHead(nn.Module):
                     sizes=sizes_gpu if sizes_gpu is not None else features.sizes,
                     node_owner=node_owner,
                 )
-                blocks = blocks + zbl_off
-                diagonal = diagonal + zbl_diag
+                phys_off = phys_off + zbl_off
+                phys_diag = phys_diag + zbl_diag
+
+            if self.born_huang_basis:
+                masses = atomic_mass_table(str(device))[numbers]
+                phys_off, phys_diag = project_packed_blocks_eckart(
+                    phys_off,
+                    phys_diag,
+                    features.positions,
+                    masses,
+                    i_all,
+                    j_all,
+                    node_owner,
+                    len(sizes),
+                )
+            blocks = blocks + phys_off
+            diagonal = diagonal + phys_diag
 
         if as_tensor == "pair-blocks":
             return blocks, diagonal
@@ -1043,6 +1327,9 @@ class CartesianTensorHIPOrb(nn.Module):
         readout_hidden: int = 384,
         use_bf16_gemms: bool = False,
         readout_version: int = 1,
+        born_huang_basis: bool = False,
+        charge_response_v2: bool = False,
+        num_angular_channels: int = 8,
         pure_geometry_only: bool = False,
     ):
         super().__init__()
@@ -1065,14 +1352,25 @@ class CartesianTensorHIPOrb(nn.Module):
             readout_hidden=readout_hidden,
             use_bf16_gemms=use_bf16_gemms,
             readout_version=readout_version,
+            born_huang_basis=born_huang_basis,
+            charge_response_v2=charge_response_v2,
+            num_angular_channels=num_angular_channels,
         )
         if self.pure_geometry_only:
             self.head.config["pure_geometry_only"] = True
         self.head.to(next(base.parameters()))
 
+    def set_train_base(self, enabled: bool = True):
+        self._train_base = bool(enabled)
+        self.base.requires_grad_(self._train_base)
+        if not self._train_base:
+            self.base.eval()
+        return self
+
     def train(self, mode: bool = True):
         super().train(mode)
-        self.base.eval()
+        if not getattr(self, "_train_base", False):
+            self.base.eval()
         return self
 
     def enable_compiled_backbone(self) -> None:

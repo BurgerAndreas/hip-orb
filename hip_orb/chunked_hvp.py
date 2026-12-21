@@ -183,8 +183,12 @@ def _undirected_strict_radius_pairs(
     cutoff: float,
     row_block: int = 512,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return unique undirected pairs (i < j) strictly within cutoff in O(N * row_block) memory."""
+    """Return unique undirected pairs (i < j) strictly within cutoff in O(N) memory."""
     n = len(pos)
+    if n >= 1024:
+        from hip_orb.pme_hvp import cell_list_radius_pairs
+
+        return cell_list_radius_pairs(pos, cutoff)
     device = pos.device
     rc2 = float(cutoff) * float(cutoff)
     i_parts, j_parts = [], []
@@ -312,6 +316,86 @@ def _charge_flux_hvp_chunked(
     return hv_pol
 
 
+def _local_charge_flux_hvp_chunked(
+    positions: torch.Tensor,
+    charges: torch.Tensor,
+    v64: torch.Tensor,
+    cf_i: torch.Tensor,
+    cf_j: torch.Tensor,
+    q_ij: torch.Tensor,
+    q_ji: torch.Tensor,
+    constant: float,
+    *,
+    star_geom=None,
+    cf_in_star_idx: torch.Tensor | None = None,
+    row_block: int = 512,
+) -> torch.Tensor:
+    """Exact matrix-free local bond charge-transfer HVP (no 1/N global mean subtraction)."""
+    from hip_orb.v3_physics import local_charge_flux_adj, local_charge_flux_dq
+
+    n = len(positions)
+    device = positions.device
+    if cf_i.numel() == 0 or n <= 1:
+        return torch.zeros((n, 3), device=device, dtype=torch.float64)
+
+    pos64 = positions.double()
+    q64 = charges.reshape(-1).double()
+    q_ij64 = q_ij.double()
+    q_ji64 = q_ji.double()
+    k = float(constant)
+
+    dq = local_charge_flux_dq(
+        v64.unsqueeze(-1),
+        cf_i,
+        cf_j,
+        q_ij64,
+        q_ji64,
+        star_geom=star_geom,
+        cf_in_star_idx=cf_in_star_idx,
+    ).squeeze(-1)
+
+    psi = torch.zeros(n, device=device, dtype=torch.float64)
+    hv_pol = torch.zeros((n, 3), device=device, dtype=torch.float64)
+    for start in range(0, n, row_block):
+        stop = min(start + row_block, n)
+        rows = torch.arange(start, stop, device=device)[:, None]
+        cols = torch.arange(start, n, device=device)[None, :]
+        delta = pos64[start:stop, None, :] - pos64[None, start:n, :]
+        r2 = (delta * delta).sum(dim=-1)
+        bi, bj = (cols > rows).nonzero(as_tuple=True)
+        if len(bi) == 0:
+            continue
+        ii = bi + start
+        jj = bj + start
+        dvec = delta[bi, bj]
+        r = r2[bi, bj].sqrt().clamp_min(1e-8)
+        inv_r = 1.0 / r
+        inv_r3 = inv_r * inv_r * inv_r
+        u_vec = (k * inv_r3)[:, None] * dvec
+
+        psi.index_add_(0, ii, k * dq[jj] * inv_r)
+        psi.index_add_(0, jj, k * dq[ii] * inv_r)
+
+        dv_dot = (u_vec * (v64[jj] - v64[ii])).sum(dim=-1)
+        psi.index_add_(0, ii, q64[jj] * dv_dot)
+        psi.index_add_(0, jj, q64[ii] * dv_dot)
+
+        w_pair = (dq[ii] * q64[jj] + dq[jj] * q64[ii])[:, None] * u_vec
+        hv_pol.index_add_(0, jj, w_pair)
+        hv_pol.index_add_(0, ii, -w_pair)
+
+    hv_adj = local_charge_flux_adj(
+        psi.unsqueeze(-1),
+        cf_i,
+        cf_j,
+        q_ij64,
+        q_ji64,
+        star_geom=star_geom,
+        cf_in_star_idx=cf_in_star_idx,
+    ).squeeze(-1)
+    return hv_pol + hv_adj
+
+
 @torch.no_grad()
 def predict_cartesian_hvp(
     model,
@@ -322,6 +406,7 @@ def predict_cartesian_hvp(
     include_coulomb: bool = True,
     chunk_pairs: int = 65536,
     backbone_chunk_rows: int = 65536,
+    pme_threshold: int = 4096,
     return_diagnostics: bool = False,
 ):
     """Matrix-free O(N + chunk_pairs) HVP for CartesianTensorHIPOrb using fused CSR Triton kernels."""
@@ -362,6 +447,7 @@ def predict_cartesian_hvp(
             ehead.mlp(torch.cat((nodes_final, q_lat), dim=-1)).squeeze(-1)
         ).detach()
         charges = q_lat.reshape(-1).detach()
+        del out, q_lat
     finally:
         for hk in hooks:
             hk.remove()
@@ -376,7 +462,12 @@ def predict_cartesian_hvp(
     constant = float(coulomb.coulomb_constant)
     sigma = coulomb.direct_coulomb_erf_damping_sigma
 
-    phi_c, efield = _electrostatics_chunked(pos, charges, constant)
+    if n >= pme_threshold:
+        from hip_orb.pme_hvp import pme_electrostatics
+
+        phi_c, efield = pme_electrostatics(pos, charges, constant)
+    else:
+        phi_c, efield = _electrostatics_chunked(pos, charges, constant)
     phi_scaled = phi_c * 0.1
     efield_scaled = efield * 0.1
     efield_norm = efield_scaled.norm(dim=-1, keepdim=True)
@@ -562,6 +653,9 @@ def predict_cartesian_hvp(
     pr = head.pair_readout
     hp = pr.read_lin(pr.norm(h))
     readout_v = int(getattr(head, "readout_version", 1))
+    born_huang = bool(getattr(head, "born_huang_basis", False))
+    cr_v2 = bool(getattr(head, "charge_response_v2", False))
+    star_cutoff = max(head.msg_cutoff, head.charge_flux_cutoff)
     dummy_csr = build_bidirectional_csr(
         torch.empty(0, device=device, dtype=torch.long),
         torch.empty(0, device=device, dtype=torch.long),
@@ -573,7 +667,57 @@ def predict_cartesian_hvp(
     cf_src_parts: list[torch.Tensor] = []
     cf_dst_parts: list[torch.Tensor] = []
     cf_vec_parts: list[torch.Tensor] = []
+    cf_i_parts: list[torch.Tensor] = []
+    cf_j_parts: list[torch.Tensor] = []
+    cf_qij_parts: list[torch.Tensor] = []
+    cf_qji_parts: list[torch.Tensor] = []
+    cf_star_parts: list[torch.Tensor] = []
     eye_f32 = torch.eye(3, device=device, dtype=torch.float32)[None]
+
+    star_geom = None
+    h_ang = None
+    ang_lam = None
+    if born_huang:
+        from hip_orb.v3_physics import (
+            _cross_vec_multi,
+            _star_adjoint_to_disp,
+            _star_omega_from_disp,
+            build_star_inertia_pinv,
+            decompose_born_huang_springs,
+        )
+
+        star_global_parts: list[torch.Tensor] = []
+        for s0 in range(0, num_pairs, chunk_pairs):
+            s1 = min(s0 + chunk_pairs, num_pairs)
+            d_sub = pos[pair_j[s0:s1].long()] - pos[pair_i[s0:s1].long()]
+            r_sub = d_sub.norm(dim=-1)
+            loc_keep = torch.nonzero(r_sub < star_cutoff, as_tuple=False).reshape(-1)
+            if loc_keep.numel() > 0:
+                star_global_parts.append(loc_keep + s0)
+        if star_global_parts:
+            star_global_idx = torch.cat(star_global_parts, dim=0)
+            si_all = pair_i[star_global_idx].long()
+            sj_all = pair_j[star_global_idx].long()
+            sr_all = (pos[sj_all] - pos[si_all]).norm(dim=-1)
+        else:
+            si_all = sj_all = torch.empty(0, device=device, dtype=torch.long)
+            sr_all = torch.empty(0, device=device, dtype=dtype)
+        star_geom, _ = build_star_inertia_pinv(
+            pos, si_all, sj_all, sr_all, math.nextafter(float(star_cutoff), math.inf)
+        )
+        p_star = int(star_geom.star_i.numel())
+        h_ang, ang_lam = pr.compute_angular_node_state(hp)
+        omega_bh = _star_omega_from_disp(star_geom, v64.unsqueeze(-1))
+        hv_bh = torch.zeros((n, 3, 1), device=device, dtype=torch.float64)
+        f_star_ij = torch.zeros((p_star, 3, 1), device=device, dtype=torch.float64)
+        f_star_ji = torch.zeros((p_star, 3, 1), device=device, dtype=torch.float64)
+        m_ang = int(getattr(head, "num_angular_channels", 8))
+        has_ang = bool(h_ang is not None and ang_lam is not None and m_ang > 0 and p_star > 0)
+        if has_ang:
+            xi_ang = torch.zeros((n, m_ang, 1), device=device, dtype=torch.float64)
+            g_star_ij = torch.empty((p_star, 3, m_ang), device=device, dtype=torch.float32)
+            g_star_ji = torch.empty((p_star, 3, m_ang), device=device, dtype=torch.float32)
+        star_cursor = 0
 
     for start in range(0, num_pairs, chunk_pairs):
         stop = min(start + chunk_pairs, num_pairs)
@@ -607,31 +751,115 @@ def predict_cartesian_hvp(
                 ),
                 dim=-1,
             )
-            b_undir, cf_data = pr.forward_projected_undirected(
-                hp,
-                ci,
-                cj,
-                r_ij,
-                u_ij,
-                cond_even,
-                cond_odd,
-                dummy_csr,
-                cf_cutoff=head.charge_flux_cutoff,
-                n_atoms=n,
-            )
+            if born_huang:
+                b_undir, cf_data, ang_data = pr.forward_projected_undirected(
+                    hp,
+                    ci,
+                    cj,
+                    r_ij,
+                    u_ij,
+                    cond_even,
+                    cond_odd,
+                    dummy_csr,
+                    cf_cutoff=head.charge_flux_cutoff,
+                    n_atoms=n,
+                    star_cutoff=star_cutoff,
+                    h_ang=h_ang,
+                )
+            else:
+                b_undir, cf_data = pr.forward_projected_undirected(
+                    hp,
+                    ci,
+                    cj,
+                    r_ij,
+                    u_ij,
+                    cond_even,
+                    cond_odd,
+                    dummy_csr,
+                    cf_cutoff=head.charge_flux_cutoff,
+                    n_atoms=n,
+                )
+                ang_data = None
+
             w_phys_u = (1.0 / (1.0 + (r_ij / head.decay_scale).pow(3))) * poly_envelope(
                 r_ij, head.readout_cutoff
             )
             blk64 = (b_undir * w_phys_u[:, None, None]).double()
-            blk64_t = blk64.transpose(-1, -2)
-            hv_off.index_add_(0, ci, torch.bmm(blk64, v64[cj, :, None]).squeeze(-1))
-            hv_off.index_add_(0, cj, torch.bmm(blk64_t, v64[ci, :, None]).squeeze(-1))
-            row_sum64.index_add_(0, ci, blk64)
-            row_sum64.index_add_(0, cj, blk64_t)
-            if head.use_charge_flux and cf_data is not None:
-                cf_src_parts.append(cf_data[0])
-                cf_dst_parts.append(cf_data[1])
-                cf_vec_parts.append(cf_data[2])
+            if (
+                head.use_charge_flux
+                and cr_v2
+                and isinstance(cf_data, dict)
+                and cf_data["theta_q2"] is not None
+            ):
+                q2_blk = (
+                    phi_c[cf_data["cf_i"]].double() - phi_c[cf_data["cf_j"]].double()
+                )[:, None, None] * cf_data["theta_q2"].double()
+                blk64 = blk64.index_add(0, cf_data["cf_idx"], q2_blk)
+
+            if born_huang:
+                b_sym64 = 0.5 * (blk64 + blk64.transpose(-1, -2))
+                star_sub_loc = torch.nonzero(r_ij < star_cutoff, as_tuple=False).reshape(-1)
+                k_loc = int(star_sub_loc.numel())
+                d64 = pos[cj].double() - pos[ci].double()
+                r64 = d64.norm(dim=-1).clamp_min(1e-12)
+                u64 = d64 / r64.unsqueeze(-1)
+                kappa_c, s_perp_c = decompose_born_huang_springs(
+                    b_sym64, u64, r64, star_sub_loc, star_cutoff
+                )
+                dv_c = v64[cj] - v64[ci]
+                proj_c = (u64 * dv_c).sum(dim=-1)
+                f_cent = (u64 * (kappa_c * proj_c)[:, None]).unsqueeze(-1)
+                hv_bh.index_add_(0, cj, f_cent)
+                hv_bh.index_add_(0, ci, -f_cent)
+
+                if k_loc > 0:
+                    s0_cur, s1_cur = star_cursor, star_cursor + k_loc
+                    si_c = star_geom.star_i[s0_cur:s1_cur]
+                    sj_c = star_geom.star_j[s0_cur:s1_cur]
+                    d_sc = star_geom.star_d_ij[s0_cur:s1_cur]
+                    dv_s = (v64[sj_c] - v64[si_c]).unsqueeze(-1)
+                    dr_ij_s = dv_s + _cross_vec_multi(d_sc, omega_bh[si_c])
+                    dr_ji_s = -dv_s - _cross_vec_multi(d_sc, omega_bh[sj_c])
+                    sp_half = 0.5 * s_perp_c
+                    f_star_ij[s0_cur:s1_cur] = torch.bmm(sp_half, dr_ij_s)
+                    f_star_ji[s0_cur:s1_cur] = torch.bmm(sp_half, dr_ji_s)
+                    if has_ang and ang_data is not None:
+                        _, g_ij_c, g_ji_c = ang_data
+                        g_star_ij[s0_cur:s1_cur] = g_ij_c
+                        g_star_ji[s0_cur:s1_cur] = g_ji_c
+                        xi_ang.index_add_(0, si_c, torch.bmm(g_ij_c.double().transpose(1, 2), dr_ij_s))
+                        xi_ang.index_add_(0, sj_c, torch.bmm(g_ji_c.double().transpose(1, 2), dr_ji_s))
+
+                if head.use_charge_flux and cf_data is not None:
+                    if cr_v2 and isinstance(cf_data, dict):
+                        cf_i_parts.append(cf_data["cf_i"])
+                        cf_j_parts.append(cf_data["cf_j"])
+                        cf_qij_parts.append(cf_data["q_ij"])
+                        cf_qji_parts.append(cf_data["q_ji"])
+                        cf_star_parts.append(
+                            star_cursor + torch.searchsorted(star_sub_loc, cf_data["cf_idx"])
+                        )
+                    else:
+                        cf_src_parts.append(cf_data[0])
+                        cf_dst_parts.append(cf_data[1])
+                        cf_vec_parts.append(cf_data[2])
+                star_cursor += k_loc
+            else:
+                blk64_t = blk64.transpose(-1, -2)
+                hv_off.index_add_(0, ci, torch.bmm(blk64, v64[cj, :, None]).squeeze(-1))
+                hv_off.index_add_(0, cj, torch.bmm(blk64_t, v64[ci, :, None]).squeeze(-1))
+                row_sum64.index_add_(0, ci, blk64)
+                row_sum64.index_add_(0, cj, blk64_t)
+                if head.use_charge_flux and cf_data is not None:
+                    if cr_v2 and isinstance(cf_data, dict):
+                        cf_i_parts.append(cf_data["cf_i"])
+                        cf_j_parts.append(cf_data["cf_j"])
+                        cf_qij_parts.append(cf_data["q_ij"])
+                        cf_qji_parts.append(cf_data["q_ji"])
+                    else:
+                        cf_src_parts.append(cf_data[0])
+                        cf_dst_parts.append(cf_data[1])
+                        cf_vec_parts.append(cf_data[2])
         else:
             s_dir = torch.cat((ci, cj), dim=0)
             d_dir = torch.cat((cj, ci), dim=0)
@@ -670,22 +898,40 @@ def predict_cartesian_hvp(
                     cf_dst_parts.append(d_dir[cf_sub])
                     cf_vec_parts.append(qf_dir[cf_sub] * cf_env[:, None])
 
-    diag64 = -0.5 * (row_sum64 + row_sum64.transpose(-1, -2))
-    hv = hv_off + torch.bmm(diag64, v64[:, :, None]).squeeze(-1)
+    if born_huang:
+        if p_star > 0:
+            if has_ang and ang_lam is not None:
+                scaled_xi = ang_lam.double()[:, :, None] * xi_ang
+                for s0 in range(0, p_star, chunk_pairs):
+                    s1 = min(s0 + chunk_pairs, p_star)
+                    si_s = star_geom.star_i[s0:s1]
+                    sj_s = star_geom.star_j[s0:s1]
+                    f_star_ij[s0:s1] = f_star_ij[s0:s1] + torch.bmm(
+                        g_star_ij[s0:s1].double(), scaled_xi[si_s]
+                    )
+                    f_star_ji[s0:s1] = f_star_ji[s0:s1] + torch.bmm(
+                        g_star_ji[s0:s1].double(), scaled_xi[sj_s]
+                    )
+                del g_star_ij, g_star_ji, xi_ang, scaled_xi
+            _star_adjoint_to_disp(star_geom, f_star_ij, f_star_ji, hv_bh)
+        del f_star_ij, f_star_ji
+        hv_neural = hv_bh.squeeze(-1)
+    else:
+        diag64 = -0.5 * (row_sum64 + row_sum64.transpose(-1, -2))
+        hv_neural = hv_off + torch.bmm(diag64, v64[:, :, None]).squeeze(-1)
 
-    if head.use_charge_flux and cf_src_parts:
-        hv = hv + _charge_flux_hvp_chunked(
-            pos,
-            charges,
-            v64,
-            torch.cat(cf_src_parts, dim=0),
-            torch.cat(cf_dst_parts, dim=0),
-            torch.cat(cf_vec_parts, dim=0),
-            constant,
-        )
+    cf_i_all = torch.cat(cf_i_parts, dim=0) if cf_i_parts else None
+    cf_j_all = torch.cat(cf_j_parts, dim=0) if cf_j_parts else None
+    cf_qij_all = torch.cat(cf_qij_parts, dim=0) if cf_qij_parts else None
+    cf_qji_all = torch.cat(cf_qji_parts, dim=0) if cf_qji_parts else None
+    cf_star_all = torch.cat(cf_star_parts, dim=0) if cf_star_parts else None
 
+    cf_src_all = torch.cat(cf_src_parts, dim=0) if cf_src_parts else None
+    cf_dst_all = torch.cat(cf_dst_parts, dim=0) if cf_dst_parts else None
+    cf_vec_all = torch.cat(cf_vec_parts, dim=0) if cf_vec_parts else None
+
+    z_off64 = z_diag64 = zi_l = zj_l = None
     if include_coulomb:
-        hv = hv + coulomb_hvp_chunked(pos, charges, v64, constant, sigma, cutoff=coulomb_cutoff)
         zbl_mod = getattr(model.base, "pair_repulsion_fn", None) if getattr(model.base, "pair_repulsion", False) else None
         if head.use_zbl and zbl_mod is not None:
             zbl_cut = (
@@ -695,11 +941,100 @@ def predict_cartesian_hvp(
             )
             zi, zj = _undirected_strict_radius_pairs(pos, zbl_cut)
             if len(zi) > 0:
-                z_off, z_diag = zbl_pair_blocks(pos, numbers, zi.long(), zj.long(), zbl_mod, sizes=graph.n_node)
+                zi_l, zj_l = zi.long(), zj.long()
+                z_off, z_diag = zbl_pair_blocks(pos, numbers, zi_l, zj_l, zbl_mod, sizes=graph.n_node)
                 z_off64 = z_off.double()
-                hv = hv + torch.bmm(z_diag.double(), v64[:, :, None]).squeeze(-1)
-                hv.index_add_(0, zi.long(), torch.bmm(z_off64, v64[zj.long(), :, None]).squeeze(-1))
-                hv.index_add_(0, zj.long(), torch.bmm(z_off64.transpose(-1, -2), v64[zi.long(), :, None]).squeeze(-1))
+                z_diag64 = z_diag.double()
+
+    use_pme = bool(n >= pme_threshold and coulomb_cutoff is None)
+
+    def _eval_phys_and_pol_hvp(v_in64: torch.Tensor) -> torch.Tensor:
+        hv_p = torch.zeros((n, 3), device=device, dtype=torch.float64)
+        if use_pme:
+            from hip_orb.pme_hvp import pme_coulomb_and_cf_hvp
+            from hip_orb.v3_physics import local_charge_flux_adj, local_charge_flux_dq
+
+            dq_v = None
+            if head.use_charge_flux:
+                if cr_v2 and cf_i_all is not None and cf_i_all.numel() > 0:
+                    dq_v = local_charge_flux_dq(
+                        v_in64.unsqueeze(-1),
+                        cf_i_all,
+                        cf_j_all,
+                        cf_qij_all.double(),
+                        cf_qji_all.double(),
+                        star_geom=star_geom if born_huang else None,
+                        cf_in_star_idx=cf_star_all if born_huang else None,
+                    ).squeeze(-1)
+                elif cf_src_all is not None and cf_src_all.numel() > 0:
+                    dq_raw = torch.zeros(n, device=device, dtype=torch.float64)
+                    dv_e = v_in64[cf_dst_all] - v_in64[cf_src_all]
+                    dq_raw.index_add_(0, cf_src_all, (cf_vec_all.double() * dv_e).sum(dim=-1))
+                    dq_v = dq_raw - dq_raw.mean()
+
+            if include_coulomb or dq_v is not None:
+                hv_pme, dphi_pme = pme_coulomb_and_cf_hvp(
+                    pos,
+                    charges,
+                    v_in64,
+                    constant,
+                    sigma=sigma,
+                    dq64=dq_v,
+                    include_fixed_coulomb=include_coulomb,
+                )
+                hv_p = hv_p + hv_pme
+                if head.use_charge_flux:
+                    if cr_v2 and cf_i_all is not None and cf_i_all.numel() > 0:
+                        hv_p = hv_p + local_charge_flux_adj(
+                            dphi_pme.unsqueeze(-1),
+                            cf_i_all,
+                            cf_j_all,
+                            cf_qij_all.double(),
+                            cf_qji_all.double(),
+                            star_geom=star_geom if born_huang else None,
+                            cf_in_star_idx=cf_star_all if born_huang else None,
+                        ).squeeze(-1)
+                    elif cf_src_all is not None and cf_src_all.numel() > 0:
+                        psi_c = dphi_pme - dphi_pme.mean()
+                        msg_j = psi_c[cf_src_all, None] * cf_vec_all.double()
+                        hv_p.index_add_(0, cf_dst_all, msg_j)
+                        hv_p.index_add_(0, cf_src_all, -msg_j)
+        else:
+            if head.use_charge_flux:
+                if cr_v2 and cf_i_all is not None and cf_i_all.numel() > 0:
+                    hv_p = hv_p + _local_charge_flux_hvp_chunked(
+                        pos,
+                        charges,
+                        v_in64,
+                        cf_i_all,
+                        cf_j_all,
+                        cf_qij_all,
+                        cf_qji_all,
+                        constant,
+                        star_geom=star_geom if born_huang else None,
+                        cf_in_star_idx=cf_star_all if born_huang else None,
+                    )
+                elif cf_src_all is not None and cf_src_all.numel() > 0:
+                    hv_p = hv_p + _charge_flux_hvp_chunked(
+                        pos, charges, v_in64, cf_src_all, cf_dst_all, cf_vec_all, constant
+                    )
+            if include_coulomb:
+                hv_p = hv_p + coulomb_hvp_chunked(pos, charges, v_in64, constant, sigma, cutoff=coulomb_cutoff)
+
+        if z_off64 is not None and z_diag64 is not None and zi_l is not None and zj_l is not None:
+            hv_p = hv_p + torch.bmm(z_diag64, v_in64[:, :, None]).squeeze(-1)
+            hv_p.index_add_(0, zi_l, torch.bmm(z_off64, v_in64[zj_l, :, None]).squeeze(-1))
+            hv_p.index_add_(0, zj_l, torch.bmm(z_off64.transpose(-1, -2), v_in64[zi_l, :, None]).squeeze(-1))
+        return hv_p
+
+    if born_huang:
+        from hip_orb.packed_training import atomic_mass_table
+        from hip_orb.v3_physics import eckart_project_hvp
+
+        masses = atomic_mass_table(str(device))[numbers]
+        hv = hv_neural + eckart_project_hvp(_eval_phys_and_pol_hvp, v64, pos, masses)
+    else:
+        hv = hv_neural + _eval_phys_and_pol_hvp(v64)
 
     if return_diagnostics:
         return hv, dict(
@@ -769,6 +1104,7 @@ def predict_equivariant_hvp(
             ehead.mlp(torch.cat((nodes_final, q_lat), dim=-1)).squeeze(-1)
         ).detach()
         charges = q_lat.reshape(-1).detach()
+        del out, q_lat
     finally:
         for hk in hooks:
             hk.remove()
@@ -1117,6 +1453,7 @@ def predict_hvp(
     include_coulomb: bool = True,
     chunk_pairs: int = 131072,
     backbone_chunk_rows: int = 65536,
+    pme_threshold: int = 4096,
     return_diagnostics: bool = False,
 ):
     """Streamed HIP-Orb Hessian-vector product H @ direction in O(N + chunk_pairs) memory.
@@ -1152,6 +1489,7 @@ def predict_hvp(
             include_coulomb=include_coulomb,
             chunk_pairs=chunk_pairs,
             backbone_chunk_rows=backbone_chunk_rows,
+            pme_threshold=pme_threshold,
             return_diagnostics=return_diagnostics,
         )
     if head_type == "equivariant_so2_l2":

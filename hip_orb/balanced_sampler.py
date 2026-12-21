@@ -91,6 +91,9 @@ class BalancedBatchSampler(Sampler):
         digest.update(
             json.dumps(["/".join(Path(p).parts[-3:]) for p in getattr(dataset, "paths", [])]).encode()
         )
+        if getattr(dataset, "shard_rows", None) is not None:
+            for r_arr in dataset.shard_rows:
+                digest.update(np.asarray(r_arr, dtype=np.int32).tobytes())
         self.fingerprint = digest.hexdigest()
         if cache_path is not None and Path(cache_path).exists():
             with np.load(cache_path, allow_pickle=False) as plan:
