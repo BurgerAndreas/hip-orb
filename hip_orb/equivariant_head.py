@@ -686,12 +686,98 @@ class EquivariantHIPHead(nn.Module):
             return positions.new_zeros((i_all.numel(), 3, 3)), positions.new_zeros((n_total, 3, 3))
 
         with torch.amp.autocast(device_type=device.type, enabled=False):
+            from hip_orb.cartesian_kernels import unique_index_select
+
             pos = positions.float() if orig_dtype in (torch.float16, torch.bfloat16) else positions
             q_all = charges.to(pos.dtype)
             gv_all = cf_vec.to(pos.dtype)
             k_const = float(constant)
             n_mols = len(sizes)
             n_max = max(sizes)
+
+            def _eval_padded_bucket(
+                b_mols: int,
+                b_max: int,
+                b_sizes_t: torch.Tensor,
+                edge_mol: torch.Tensor,
+                edge_la_src: torch.Tensor,
+                edge_la_dst: torch.Tensor,
+                edge_gv: torch.Tensor,
+                node_mol: torch.Tensor,
+                node_la: torch.Tensor,
+                node_pos: torch.Tensor,
+                node_q: torch.Tensor,
+            ) -> torch.Tensor:
+                """Evaluate (B, b_max, b_max, 3, 3) polarization Hessian blocks using zero-atomic 1D ops."""
+                d_idx = torch.arange(b_max, device=device, dtype=torch.long)
+                diag_lin = (d_idx * b_max + d_idx)[None, :, None].expand(b_mols, b_max, 3)
+
+                lin_e = (edge_mol * b_max + edge_la_src) * b_max + edge_la_dst
+                J_flat = pos.new_zeros((b_mols * b_max * b_max, 3)).index_add(0, lin_e, edge_gv)
+                J = J_flat.reshape(b_mols, b_max, b_max, 3)
+                J = J.reshape(b_mols, b_max * b_max, 3).scatter(1, diag_lin, -J.sum(dim=2)).reshape(
+                    b_mols, b_max, b_max, 3
+                )
+
+                valid_1d = (d_idx[None, :] < b_sizes_t[:, None]).to(pos.dtype)
+                denom = b_sizes_t[:, None, None, None].to(pos.dtype).clamp_min(1.0)
+                J = (J - J.sum(dim=1, keepdim=True) / denom) * (
+                    valid_1d[:, :, None, None] * valid_1d[:, None, :, None]
+                )
+
+                node_lin = node_mol * b_max + node_la
+                pos_pad = pos.new_zeros((b_mols * b_max, 3)).index_copy(0, node_lin, node_pos).reshape(
+                    b_mols, b_max, 3
+                )
+                q_pad = pos.new_zeros((b_mols * b_max,)).index_copy(0, node_lin, node_q).reshape(b_mols, b_max)
+
+                diff = pos_pad[:, :, None, :] - pos_pad[:, None, :, :]
+                off_valid = ((valid_1d[:, :, None] * valid_1d[:, None, :]) > 0.5) & (
+                    d_idx[:, None] != d_idx[None, :]
+                )[None, :, :]
+                dist = diff.norm(dim=-1)
+                inv_r = torch.where(off_valid, 1.0 / dist.clamp_min(1e-8), torch.zeros_like(dist))
+                K_coul = k_const * inv_r
+                inv_r3 = inv_r * inv_r * inv_r
+                G_phi = k_const * q_pad[:, None, :, None] * diff * inv_r3[:, :, :, None]
+                G_phi = G_phi.reshape(b_mols, b_max * b_max, 3).scatter(
+                    1, diag_lin, -G_phi.sum(dim=2)
+                ).reshape(b_mols, b_max, b_max, 3)
+
+                J_mat = J.reshape(b_mols, b_max, 3 * b_max)
+                G_mat = G_phi.reshape(b_mols, b_max, 3 * b_max)
+                KJ = torch.bmm(K_coul, J_mat) + G_mat
+                H_pol = torch.bmm(J_mat.transpose(1, 2), KJ) + torch.bmm(G_mat.transpose(1, 2), J_mat)
+                return H_pol.reshape(b_mols, b_max, 3, b_max, 3).permute(0, 1, 3, 2, 4).contiguous()
+
+            def _eval_single_mol(
+                n: int,
+                sa: torch.Tensor,
+                sb: torch.Tensor,
+                gv: torch.Tensor,
+                pos_m: torch.Tensor,
+                q_m: torch.Tensor,
+            ) -> torch.Tensor:
+                d_idx = torch.arange(n, device=device, dtype=torch.long)
+                diag_lin = (d_idx * n + d_idx)[:, None].expand(n, 3)
+                lin_e = sa * n + sb
+                J = pos.new_zeros((n * n, 3)).index_add(0, lin_e, gv).reshape(n, n, 3)
+                J = J.reshape(n * n, 3).scatter(0, diag_lin, -J.sum(dim=1)).reshape(n, n, 3)
+                J = J - J.mean(dim=0, keepdim=True)
+                J_mat = J.reshape(n, 3 * n)
+
+                diff = pos_m[:, None, :] - pos_m[None, :, :]
+                dist = diff.norm(dim=-1)
+                inv_r = torch.where(dist > 0, 1.0 / dist.clamp_min(1e-8), torch.zeros_like(dist))
+                K_coul = k_const * inv_r
+                inv_r3 = inv_r * inv_r * inv_r
+                G_phi = k_const * q_m[None, :, None] * diff * inv_r3[:, :, None]
+                G_phi = G_phi.reshape(n * n, 3).scatter(0, diag_lin, -G_phi.sum(dim=1)).reshape(n, n, 3)
+                G_phi_mat = G_phi.reshape(n, 3 * n)
+
+                KJ = K_coul @ J_mat + G_phi_mat
+                H_pol = J_mat.T @ KJ + G_phi_mat.T @ J_mat
+                return H_pol.reshape(n, 3, n, 3).permute(0, 2, 1, 3).contiguous()
 
             # Avoid O(B * n_max^3) padding waste when 1-3 large molecules share a batch with many small molecules!
             # Only use single uniform padded bmm when average cubic work is at least 50% of padded cubic work.
@@ -701,47 +787,29 @@ class EquivariantHIPHead(nn.Module):
                 sizes_t = sizes_gpu if sizes_gpu is not None else torch.tensor(sizes, device=device, dtype=torch.long)
                 offsets = F.pad(sizes_t.cumsum(0), (1, 0))[:-1]
                 local_atom = torch.arange(n_total, device=device, dtype=torch.long) - offsets[node_owner]
+                mol_e = node_owner.index_select(0, cf_src)
+                H_pol_flat = _eval_padded_bucket(
+                    n_mols,
+                    n_max,
+                    sizes_t,
+                    mol_e,
+                    local_atom.index_select(0, cf_src),
+                    local_atom.index_select(0, cf_dst),
+                    gv_all,
+                    node_owner,
+                    local_atom,
+                    pos,
+                    q_all,
+                ).reshape(-1, 3, 3)
 
-                J = pos.new_zeros((n_mols, n_max, n_max, 3))
-                mol_e = node_owner[cf_src]
-                J.index_put_((mol_e, local_atom[cf_src], local_atom[cf_dst]), gv_all, accumulate=True)
-
-                d_idx = torch.arange(n_max, device=device)
-                J[:, d_idx, d_idx, :] = -J.sum(dim=2)
-
-                valid_1d = (d_idx[None, :] < sizes_t[:, None]).to(pos.dtype)  # (B, n_max)
-                denom = sizes_t[:, None, None, None].to(pos.dtype).clamp_min(1.0)
-                J = (J - J.sum(dim=1, keepdim=True) / denom) * (
-                    valid_1d[:, :, None, None] * valid_1d[:, None, :, None]
-                )
-
-                pos_pad = pos.new_zeros((n_mols, n_max, 3))
-                q_pad = pos.new_zeros((n_mols, n_max))
-                pos_pad[node_owner, local_atom] = pos
-                q_pad[node_owner, local_atom] = q_all
-
-                diff = pos_pad[:, :, None, :] - pos_pad[:, None, :, :]  # (B, n_max, n_max, 3)
-                off_valid = (
-                    (valid_1d[:, :, None] * valid_1d[:, None, :]) > 0.5
-                ) & (d_idx[:, None] != d_idx[None, :])[None, :, :]
-                dist = diff.norm(dim=-1)
-                inv_r = torch.where(off_valid, 1.0 / dist.clamp_min(1e-8), torch.zeros_like(dist))
-                K_coul = k_const * inv_r
-
-                inv_r3 = inv_r * inv_r * inv_r
-                G_phi = k_const * q_pad[:, None, :, None] * diff * inv_r3[:, :, :, None]
-                G_phi[:, d_idx, d_idx, :] = -G_phi.sum(dim=2)
-
-                J_mat = J.reshape(n_mols, n_max, 3 * n_max)
-                G_mat = G_phi.reshape(n_mols, n_max, 3 * n_max)
-                KJ = torch.bmm(K_coul, J_mat) + G_mat
-                H_pol = torch.bmm(J_mat.transpose(1, 2), KJ) + torch.bmm(G_mat.transpose(1, 2), J_mat)
-                H_pol_blk = H_pol.reshape(n_mols, n_max, 3, n_max, 3).permute(0, 1, 3, 2, 4)
-
-                diag_out = H_pol_blk[node_owner, local_atom, local_atom]
+                lin_diag = (node_owner * n_max + local_atom) * n_max + local_atom
+                diag_out = unique_index_select(H_pol_flat, lin_diag)
                 if i_all.numel() > 0:
-                    pair_mol = node_owner[i_all]
-                    off_out = H_pol_blk[pair_mol, local_atom[i_all], local_atom[j_all]]
+                    pair_mol = node_owner.index_select(0, i_all)
+                    la_i = local_atom.index_select(0, i_all)
+                    la_j = local_atom.index_select(0, j_all)
+                    lin_pair = (pair_mol * n_max + la_i) * n_max + la_j
+                    off_out = unique_index_select(H_pol_flat, lin_pair)
                 else:
                     off_out = pos.new_zeros((0, 3, 3))
                 return off_out.to(orig_dtype), diag_out.to(orig_dtype)
@@ -752,8 +820,8 @@ class EquivariantHIPHead(nn.Module):
                 sizes_t = sizes_gpu if sizes_gpu is not None else torch.tensor(sizes, device=device, dtype=torch.long)
                 offsets = F.pad(sizes_t.cumsum(0), (1, 0))[:-1]
                 local_atom = torch.arange(n_total, device=device, dtype=torch.long) - offsets[node_owner]
-                mol_e = node_owner[cf_src]
-                pair_mol = node_owner[i_all] if i_all.numel() > 0 else i_all
+                mol_e = node_owner.index_select(0, cf_src)
+                pair_mol = node_owner.index_select(0, i_all) if i_all.numel() > 0 else i_all
 
                 off_out = pos.new_zeros((i_all.numel(), 3, 3))
                 diag_out = pos.new_zeros((n_total, 3, 3))
@@ -765,62 +833,41 @@ class EquivariantHIPHead(nn.Module):
                     s_map = torch.full((n_mols,), -1, device=device, dtype=torch.long)
                     s_ids_t = torch.tensor(small_ids, device=device, dtype=torch.long)
                     s_map[s_ids_t] = torch.arange(n_s_mols, device=device, dtype=torch.long)
-                    s_sizes_t = sizes_t[s_ids_t]
+                    s_sizes_t = sizes_t.index_select(0, s_ids_t)
 
-                    node_s = s_map[node_owner]
+                    node_s = s_map.index_select(0, node_owner)
                     sn_idx = torch.nonzero(node_s >= 0, as_tuple=False).reshape(-1)
-                    edge_s = s_map[mol_e]
+                    edge_s = s_map.index_select(0, mol_e)
                     se_idx = torch.nonzero(edge_s >= 0, as_tuple=False).reshape(-1)
 
                     if se_idx.numel() > 0:
-                        J_s = pos.new_zeros((n_s_mols, n_s_max, n_s_max, 3))
-                        J_s.index_put_(
-                            (edge_s[se_idx], local_atom[cf_src[se_idx]], local_atom[cf_dst[se_idx]]),
-                            gv_all[se_idx],
-                            accumulate=True,
-                        )
-                        d_s = torch.arange(n_s_max, device=device)
-                        J_s[:, d_s, d_s, :] = -J_s.sum(dim=2)
-                        val_s = (d_s[None, :] < s_sizes_t[:, None]).to(pos.dtype)
-                        den_s = s_sizes_t[:, None, None, None].to(pos.dtype).clamp_min(1.0)
-                        J_s = (J_s - J_s.sum(dim=1, keepdim=True) / den_s) * (
-                            val_s[:, :, None, None] * val_s[:, None, :, None]
-                        )
+                        la_sn = local_atom.index_select(0, sn_idx)
+                        ns_sn = node_s.index_select(0, sn_idx)
+                        Hp_s_flat = _eval_padded_bucket(
+                            n_s_mols,
+                            n_s_max,
+                            s_sizes_t,
+                            edge_s.index_select(0, se_idx),
+                            local_atom.index_select(0, cf_src.index_select(0, se_idx)),
+                            local_atom.index_select(0, cf_dst.index_select(0, se_idx)),
+                            unique_index_select(gv_all, se_idx),
+                            ns_sn,
+                            la_sn,
+                            unique_index_select(pos, sn_idx),
+                            unique_index_select(q_all, sn_idx),
+                        ).reshape(-1, 3, 3)
 
-                        pos_s = pos.new_zeros((n_s_mols, n_s_max, 3))
-                        q_s = pos.new_zeros((n_s_mols, n_s_max))
-                        la_sn = local_atom[sn_idx]
-                        ns_sn = node_s[sn_idx]
-                        pos_s[ns_sn, la_sn] = pos[sn_idx]
-                        q_s[ns_sn, la_sn] = q_all[sn_idx]
-
-                        diff_s = pos_s[:, :, None, :] - pos_s[:, None, :, :]
-                        off_val_s = ((val_s[:, :, None] * val_s[:, None, :]) > 0.5) & (
-                            d_s[:, None] != d_s[None, :]
-                        )[None, :, :]
-                        dist_s = diff_s.norm(dim=-1)
-                        inv_r_s = torch.where(off_val_s, 1.0 / dist_s.clamp_min(1e-8), torch.zeros_like(dist_s))
-                        K_s = k_const * inv_r_s
-                        G_s = k_const * q_s[:, None, :, None] * diff_s * (inv_r_s * inv_r_s * inv_r_s)[:, :, :, None]
-                        G_s[:, d_s, d_s, :] = -G_s.sum(dim=2)
-
-                        Jm_s = J_s.reshape(n_s_mols, n_s_max, 3 * n_s_max)
-                        Gm_s = G_s.reshape(n_s_mols, n_s_max, 3 * n_s_max)
-                        Hp_s = (
-                            torch.bmm(Jm_s.transpose(1, 2), torch.bmm(K_s, Jm_s) + Gm_s)
-                            + torch.bmm(Gm_s.transpose(1, 2), Jm_s)
-                        ).reshape(n_s_mols, n_s_max, 3, n_s_max, 3).permute(0, 1, 3, 2, 4)
-
-                        diag_out[sn_idx] = Hp_s[ns_sn, la_sn, la_sn]
+                        lin_ds = (ns_sn * n_s_max + la_sn) * n_s_max + la_sn
+                        diag_out.index_copy_(0, sn_idx, unique_index_select(Hp_s_flat, lin_ds))
                         if i_all.numel() > 0:
-                            pair_s = s_map[pair_mol]
+                            pair_s = s_map.index_select(0, pair_mol)
                             sp_idx = torch.nonzero(pair_s >= 0, as_tuple=False).reshape(-1)
                             if sp_idx.numel() > 0:
-                                off_out[sp_idx] = Hp_s[
-                                    pair_s[sp_idx],
-                                    local_atom[i_all[sp_idx]],
-                                    local_atom[j_all[sp_idx]],
-                                ]
+                                ps_sp = pair_s.index_select(0, sp_idx)
+                                lai_sp = local_atom.index_select(0, i_all.index_select(0, sp_idx))
+                                laj_sp = local_atom.index_select(0, j_all.index_select(0, sp_idx))
+                                lin_ps = (ps_sp * n_s_max + lai_sp) * n_s_max + laj_sp
+                                off_out.index_copy_(0, sp_idx, unique_index_select(Hp_s_flat, lin_ps))
 
                 # Evaluate only the remaining 1-3 large molecules (n > 72) individually
                 atom_offset = 0
@@ -831,38 +878,29 @@ class EquivariantHIPHead(nn.Module):
                         atom_offset += n
                         pair_offset += n_pairs
                         continue
-                    mask_e = mol_e == m
-                    e_idx = torch.nonzero(mask_e, as_tuple=False).reshape(-1)
+                    e_idx = torch.nonzero(mol_e == m, as_tuple=False).reshape(-1)
                     if e_idx.numel() > 0:
-                        sa = cf_src[e_idx] - atom_offset
-                        sb = cf_dst[e_idx] - atom_offset
-                        gv = gv_all[e_idx]
-                        J = pos.new_zeros((n, n, 3))
-                        J.index_put_((sa, sb), gv, accumulate=True)
-                        d_idx = torch.arange(n, device=device)
-                        J[d_idx, d_idx] = -J.sum(dim=1)
-                        J = J - J.mean(dim=0, keepdim=True)
-                        J_mat = J.reshape(n, 3 * n)
-
-                        pos_m = pos[atom_offset : atom_offset + n]
-                        q_m = q_all[atom_offset : atom_offset + n]
-                        diff = pos_m[:, None, :] - pos_m[None, :, :]
-                        dist = diff.norm(dim=-1)
-                        inv_r = torch.where(dist > 0, 1.0 / dist.clamp_min(1e-8), torch.zeros_like(dist))
-                        K_coul = k_const * inv_r
-                        inv_r3 = inv_r * inv_r * inv_r
-                        G_phi = k_const * q_m[None, :, None] * diff * inv_r3[:, :, None]
-                        G_phi[d_idx, d_idx] = -G_phi.sum(dim=1)
-                        G_phi_mat = G_phi.reshape(n, 3 * n)
-
-                        KJ = K_coul @ J_mat + G_phi_mat
-                        H_pol = J_mat.T @ KJ + G_phi_mat.T @ J_mat
-                        H_pol_blk = H_pol.reshape(n, 3, n, 3).permute(0, 2, 1, 3)
-                        diag_out[atom_offset : atom_offset + n] = H_pol_blk[d_idx, d_idx]
+                        sa = cf_src.index_select(0, e_idx) - atom_offset
+                        sb = cf_dst.index_select(0, e_idx) - atom_offset
+                        gv = unique_index_select(gv_all, e_idx)
+                        H_pol_flat = _eval_single_mol(
+                            n,
+                            sa,
+                            sb,
+                            gv,
+                            pos[atom_offset : atom_offset + n],
+                            q_all[atom_offset : atom_offset + n],
+                        ).reshape(-1, 3, 3)
+                        d_idx = torch.arange(n, device=device, dtype=torch.long)
+                        diag_out[atom_offset : atom_offset + n] = unique_index_select(
+                            H_pol_flat, d_idx * n + d_idx
+                        )
                         if n_pairs > 0:
                             ui = i_all[pair_offset : pair_offset + n_pairs] - atom_offset
                             uj = j_all[pair_offset : pair_offset + n_pairs] - atom_offset
-                            off_out[pair_offset : pair_offset + n_pairs] = H_pol_blk[ui, uj]
+                            off_out[pair_offset : pair_offset + n_pairs] = unique_index_select(
+                                H_pol_flat, ui * n + uj
+                            )
                     atom_offset += n
                     pair_offset += n_pairs
                 return off_out.to(orig_dtype), diag_out.to(orig_dtype)
@@ -878,38 +916,31 @@ class EquivariantHIPHead(nn.Module):
                     atom_offset += n
                     pair_offset += n_pairs
                     continue
-                mask_e = (cf_src >= atom_offset) & (cf_src < atom_offset + n)
-                if bool(mask_e.any()):
-                    sa = cf_src[mask_e] - atom_offset
-                    sb = cf_dst[mask_e] - atom_offset
-                    gv = gv_all[mask_e]
-                    J = pos.new_zeros((n, n, 3))
-                    J.index_put_((sa, sb), gv, accumulate=True)
-                    d_idx = torch.arange(n, device=device)
-                    J[d_idx, d_idx] = -J.sum(dim=1)
-                    J = J - J.mean(dim=0, keepdim=True)
-                    J_mat = J.reshape(n, 3 * n)
-
-                    pos_m = pos[atom_offset : atom_offset + n]
-                    q_m = q_all[atom_offset : atom_offset + n]
-                    diff = pos_m[:, None, :] - pos_m[None, :, :]
-                    dist = diff.norm(dim=-1)
-                    inv_r = torch.where(dist > 0, 1.0 / dist.clamp_min(1e-8), torch.zeros_like(dist))
-                    K_coul = k_const * inv_r
-                    inv_r3 = inv_r * inv_r * inv_r
-                    G_phi = k_const * q_m[None, :, None] * diff * inv_r3[:, :, None]
-                    G_phi[d_idx, d_idx] = -G_phi.sum(dim=1)
-                    G_phi_mat = G_phi.reshape(n, 3 * n)
-
-                    KJ = K_coul @ J_mat + G_phi_mat
-                    H_pol = J_mat.T @ KJ + G_phi_mat.T @ J_mat
-                    H_pol_blk = H_pol.reshape(n, 3, n, 3).permute(0, 2, 1, 3)
-
-                    diag_out[atom_offset : atom_offset + n] = H_pol_blk[d_idx, d_idx]
+                e_idx = torch.nonzero(
+                    (cf_src >= atom_offset) & (cf_src < atom_offset + n), as_tuple=False
+                ).reshape(-1)
+                if e_idx.numel() > 0:
+                    sa = cf_src.index_select(0, e_idx) - atom_offset
+                    sb = cf_dst.index_select(0, e_idx) - atom_offset
+                    gv = unique_index_select(gv_all, e_idx)
+                    H_pol_flat = _eval_single_mol(
+                        n,
+                        sa,
+                        sb,
+                        gv,
+                        pos[atom_offset : atom_offset + n],
+                        q_all[atom_offset : atom_offset + n],
+                    ).reshape(-1, 3, 3)
+                    d_idx = torch.arange(n, device=device, dtype=torch.long)
+                    diag_out[atom_offset : atom_offset + n] = unique_index_select(
+                        H_pol_flat, d_idx * n + d_idx
+                    )
                     if n_pairs > 0:
                         ui = i_all[pair_offset : pair_offset + n_pairs] - atom_offset
                         uj = j_all[pair_offset : pair_offset + n_pairs] - atom_offset
-                        off_out[pair_offset : pair_offset + n_pairs] = H_pol_blk[ui, uj]
+                        off_out[pair_offset : pair_offset + n_pairs] = unique_index_select(
+                            H_pol_flat, ui * n + uj
+                        )
                 atom_offset += n
                 pair_offset += n_pairs
             return off_out.to(orig_dtype), diag_out.to(orig_dtype)

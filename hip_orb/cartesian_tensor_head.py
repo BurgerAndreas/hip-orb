@@ -20,10 +20,13 @@ from hip_orb.cartesian_kernels import (
     build_bidirectional_csr,
     cartesian_pair_contract,
     cartesian_pair_invariants,
-    cartesian_undir_pair_block_v2,
+    cartesian_undir_pair_block_v2_split,
     cartesian_undir_pair_cf_v2,
     cartesian_undir_pair_invariants_v2,
     csr_cartesian_mp,
+    csr_cat_edge_traces,
+    csr_pair_feature_gather,
+    unique_index_select,
 )
 from hip_orb.coulomb import fixed_charge_blocks
 from hip_orb.equivariant_head import RadialBesselInvR, poly_envelope
@@ -258,9 +261,9 @@ class CartesianMessageBlock(nn.Module):
         u_node = self.src_lin(hn)
         v_node = self.dst_lin(hn)
 
-        # Endpoint scalar traces (N, C) -> gathered cleanly on edges (E, C)
+        # Endpoint scalar traces (N, C) -> fused zero-atomic CSR concatenation onto edges
         tr_node = (hn[:, 0, :] + hn[:, 4, :] + hn[:, 8, :]) * (1.0 / 3.0)
-        g_in = torch.cat((edge_cond, tr_node[src], tr_node[dst]), dim=-1)
+        g_in = csr_cat_edge_traces(edge_cond, tr_node, src, dst, csr)
         scale = (env * self.inv_sqrt_deg)[:, None, None]
         gates = self.edge_mlp(g_in).reshape(-1, 8, c) * scale.to(h.dtype)
 
@@ -464,12 +467,9 @@ class CartesianPairReadoutV2(nn.Module):
 
         raw_sym = self.out_sym(z_plus)
         direct = raw_sym[:, :2].float()
-        w_sym = raw_sym[:, 2:]
-
+        w_sym = raw_sym[:, 2:].contiguous()
         w_asym = self.out_asym(z_both)
-        w_a, w_b = w_asym.chunk(2, dim=0)
-        w_block = torch.cat((w_sym, w_a, w_b), dim=-1)
-        return direct, w_block, z_ij, z_ji
+        return direct, w_sym, w_asym, z_ij, z_ji
 
     def compute_angular_node_state(
         self, hp: torch.Tensor
@@ -504,8 +504,8 @@ class CartesianPairReadoutV2(nn.Module):
         raw_both = self.out_ang(torch.cat((z_ij_sub, z_ji_sub), dim=0)).float()  # (2*P_s, 5*M_ang)
         raw_ij, raw_ji = raw_both.split(p_s, dim=0)
 
-        ha_i = h_ang[si].float()  # (P_s, 12, M_ang)
-        ha_j = h_ang[sj].float()
+        ha_i = h_ang.index_select(0, si).float()  # (P_s, 12, M_ang)
+        ha_j = h_ang.index_select(0, sj).float()
         xi = ha_i[:, :9, :].permute(0, 2, 1).reshape(p_s, m_ang, 3, 3)
         xj = ha_j[:, :9, :].permute(0, 2, 1).reshape(p_s, m_ang, 3, 3)
         pi = ha_i[:, 9:12, :]  # (P_s, 3, M_ang)
@@ -558,11 +558,14 @@ class CartesianPairReadoutV2(nn.Module):
         inv_even, inv_odd = cartesian_undir_pair_invariants_v2(hp, pair_i, pair_j, pair_u, read_csr)
         mlp_fn = getattr(self, "_compiled_pair_mlps", None)
         if mlp_fn is not None and bool(torch.backends.cuda.matmul.allow_tf32):
-            direct, w_block, z_ij, z_ji = mlp_fn(inv_even, inv_odd, cond_even, cond_odd)
+            direct, w_sym, w_asym, z_ij, z_ji = mlp_fn(inv_even, inv_odd, cond_even, cond_odd)
         else:
-            direct, w_block, z_ij, z_ji = self._eval_pair_mlps(inv_even, inv_odd, cond_even, cond_odd)
+            direct, w_sym, w_asym, z_ij, z_ji = self._eval_pair_mlps(inv_even, inv_odd, cond_even, cond_odd)
 
-        b_mat = cartesian_undir_pair_block_v2(hp, w_block, pair_i, pair_j, pair_u, read_csr) * self.b_scale
+        b_mat = (
+            cartesian_undir_pair_block_v2_split(hp, w_sym, w_asym, pair_i, pair_j, pair_u, read_csr)
+            * self.b_scale
+        )
         u32 = pair_u.float()
         eye = torch.eye(3, device=hp.device, dtype=torch.float32)[None]
         e2 = u32[:, :, None] * u32[:, None, :] - (1.0 / 3.0) * eye
@@ -573,17 +576,17 @@ class CartesianPairReadoutV2(nn.Module):
             cf_idx = torch.nonzero(pair_r < cf_cutoff, as_tuple=False).reshape(-1)
             if cf_idx.numel() > 0:
                 p_cf = int(cf_idx.numel())
-                cf_i = pair_i[cf_idx]
-                cf_j = pair_j[cf_idx]
-                cf_r = pair_r[cf_idx]
-                cf_u = pair_u[cf_idx]
+                cf_i = pair_i.index_select(0, cf_idx)
+                cf_j = pair_j.index_select(0, cf_idx)
+                cf_r = pair_r.index_select(0, cf_idx)
+                cf_u = pair_u.index_select(0, cf_idx)
                 cf_csr = (
                     build_bidirectional_csr(cf_i, cf_j, n_atoms)
                     if torch.is_grad_enabled()
                     else _empty_csr(hp.device, n_atoms)
                 )
-                z_cf_ij = z_ij[cf_idx]
-                z_cf_ji = z_ji[cf_idx]
+                z_cf_ij = unique_index_select(z_ij, cf_idx)
+                z_cf_ji = unique_index_select(z_ji, cf_idx)
                 raw_cf = self.out_cf(torch.cat((z_cf_ij, z_cf_ji), dim=0))
                 raw_cf_ij, raw_cf_ji = raw_cf.split(p_cf, dim=0)
                 d_cf_ij = raw_cf_ij[:, 0:1].float()
@@ -638,12 +641,12 @@ class CartesianPairReadoutV2(nn.Module):
             if star_sub.numel() > 0:
                 g_ij, g_ji = self.eval_angular_edges(
                     h_ang,
-                    z_ij[star_sub],
-                    z_ji[star_sub],
-                    pair_i[star_sub],
-                    pair_j[star_sub],
-                    pair_r[star_sub],
-                    pair_u[star_sub],
+                    unique_index_select(z_ij, star_sub),
+                    unique_index_select(z_ji, star_sub),
+                    pair_i.index_select(0, star_sub),
+                    pair_j.index_select(0, star_sub),
+                    pair_r.index_select(0, star_sub),
+                    pair_u.index_select(0, star_sub),
                     float(star_cutoff),
                 )
                 ang_data = (star_sub, g_ij, g_ji)
@@ -960,14 +963,25 @@ class CartesianTensorHIPHead(nn.Module):
         total_n = n_atoms
         if features.senders.numel() > 0 and i_all.numel() > 0:
             bb_keys, bb_order = (features.senders.long() * total_n + features.receivers.long()).sort()
-            bb_padded = torch.cat((bb_proj, bb_proj.new_zeros((1, bb_proj.shape[-1]))), dim=0)
-            bb_len = len(bb_proj)
+            bb_unique = bool((bb_keys[1:] != bb_keys[:-1]).all()) if bb_keys.numel() > 1 else True
 
             def lookup_bb(a_idx, b_idx):
+                n_q = int(a_idx.numel())
+                val = bb_proj.new_zeros((n_q, bb_proj.shape[-1]))
+                if n_q == 0:
+                    return val, torch.zeros(0, device=device, dtype=dtype)
                 q = a_idx.long() * total_n + b_idx.long()
                 slot = torch.searchsorted(bb_keys, q).clamp_max(len(bb_keys) - 1)
-                found = bb_keys[slot] == q
-                val = bb_padded[torch.where(found, bb_order[slot], bb_len)]
+                found = bb_keys.index_select(0, slot) == q
+                found_idx = torch.nonzero(found, as_tuple=False).reshape(-1)
+                if found_idx.numel() > 0:
+                    src_rows = bb_order.index_select(0, slot.index_select(0, found_idx))
+                    matched = (
+                        unique_index_select(bb_proj, src_rows)
+                        if bb_unique
+                        else bb_proj.index_select(0, src_rows)
+                    )
+                    val.index_copy_(0, found_idx, matched)
                 return val, found.to(dtype)
         else:
             def lookup_bb(a_idx, b_idx):
@@ -978,13 +992,13 @@ class CartesianTensorHIPHead(nn.Module):
         dist_ij = delta_ij.norm(dim=-1)
         read_idx = torch.nonzero(dist_ij < self.readout_cutoff, as_tuple=False).reshape(-1)
 
-        ir = i_all[read_idx]
-        jr = j_all[read_idx]
-        dr = dist_ij[read_idx]
-        ur = delta_ij[read_idx] / dr.clamp_min(1e-8).unsqueeze(-1)
+        ir = i_all.index_select(0, read_idx)
+        jr = j_all.index_select(0, read_idx)
+        dr = unique_index_select(dist_ij, read_idx)
+        ur = unique_index_select(delta_ij, read_idx) / dr.clamp_min(1e-8).unsqueeze(-1)
         n_read_u = ir.numel()
 
-        # Look up backbone edge features ONCE on undirected pairs (2P searches instead of 4P!)
+        # Look up backbone edge features ONCE on undirected pairs (zero sentinel atomic collisions!)
         e_ij_u, pres_ij_u = lookup_bb(ir, jr)
         e_ji_u, pres_ji_u = lookup_bb(jr, ir)
         e_sym_u = 0.5 * (e_ij_u + e_ji_u)
@@ -992,8 +1006,8 @@ class CartesianTensorHIPHead(nn.Module):
         pres_u = torch.maximum(pres_ij_u, pres_ji_u)
 
         msg_u = torch.nonzero(dr < self.msg_cutoff, as_tuple=False).reshape(-1)
-        mi, mj = ir[msg_u], jr[msg_u]
-        mr, mu = dr[msg_u], ur[msg_u]
+        mi, mj = ir.index_select(0, msg_u), jr.index_select(0, msg_u)
+        mr, mu = unique_index_select(dr, msg_u), unique_index_select(ur, msg_u)
         m_src = torch.cat((mi, mj), dim=0)
         m_dst = torch.cat((mj, mi), dim=0)
         m_r = torch.cat((mr, mr), dim=0)
@@ -1001,25 +1015,33 @@ class CartesianTensorHIPHead(nn.Module):
         m_env = poly_envelope(m_r, self.msg_cutoff)
         mr_rad = self.msg_radial(mr)
         m_rad_dir = torch.cat((mr_rad, mr_rad), dim=0)
-        m_esym_dir = torch.cat((e_sym_u[msg_u], e_sym_u[msg_u]), dim=0)
-        m_eanti_dir = torch.cat((e_anti_u[msg_u], -e_anti_u[msg_u]), dim=0)
-        m_pres_dir = torch.cat((pres_u[msg_u], pres_u[msg_u]), dim=0)
+        e_sym_m = unique_index_select(e_sym_u, msg_u)
+        e_anti_m = unique_index_select(e_anti_u, msg_u)
+        pres_m = unique_index_select(pres_u, msg_u)
+        m_esym_dir = torch.cat((e_sym_m, e_sym_m), dim=0)
+        m_eanti_dir = torch.cat((e_anti_m, -e_anti_m), dim=0)
+        m_pres_dir = torch.cat((pres_m, pres_m), dim=0)
+        msg_csr = build_bidirectional_csr(m_src, m_dst, n_atoms)
+        z_msrc, z_mdst = csr_pair_feature_gather(z_emb, m_src, m_dst, msg_csr)
+        q_msrc = charges.index_select(0, m_src)
+        q_mdst = charges.index_select(0, m_dst)
+        phi_msrc = phi_scaled.index_select(0, m_src)
+        phi_mdst = phi_scaled.index_select(0, m_dst)
         m_cond = torch.cat(
             (
                 m_rad_dir,
-                z_emb[m_src],
-                z_emb[m_dst],
+                z_msrc,
+                z_mdst,
                 m_esym_dir,
                 m_eanti_dir,
-                charges[m_src, None],
-                charges[m_dst, None],
-                (charges[m_src] * charges[m_dst])[:, None],
-                (phi_scaled[m_src] - phi_scaled[m_dst])[:, None],
+                q_msrc[:, None],
+                q_mdst[:, None],
+                (q_msrc * q_mdst)[:, None],
+                (phi_msrc - phi_mdst)[:, None],
                 m_pres_dir[:, None],
             ),
             dim=-1,
         )
-        msg_csr = build_bidirectional_csr(m_src, m_dst, n_atoms)
 
         use_bf16 = bool(self.use_bf16_gemms and device.type == "cuda" and dtype == torch.float32)
 
@@ -1031,23 +1053,28 @@ class CartesianTensorHIPHead(nn.Module):
                 else _empty_csr(device, n_atoms)
             )
             if n_read_u > 0:
+                z_ir, z_jr = csr_pair_feature_gather(z_emb, ir, jr, read_csr)
+                q_ir = charges.index_select(0, ir)
+                q_jr = charges.index_select(0, jr)
+                phi_ir = phi_scaled.index_select(0, ir)
+                phi_jr = phi_scaled.index_select(0, jr)
                 cond_even = torch.cat(
                     (
                         self.read_radial(dr),
-                        0.5 * (z_emb[ir] + z_emb[jr]),
+                        0.5 * (z_ir + z_jr),
                         e_sym_u,
-                        0.5 * (charges[ir] + charges[jr])[:, None],
-                        (charges[ir] * charges[jr])[:, None],
+                        0.5 * (q_ir + q_jr)[:, None],
+                        (q_ir * q_jr)[:, None],
                         pres_u[:, None],
                     ),
                     dim=-1,
                 )
                 cond_odd = torch.cat(
                     (
-                        0.5 * (z_emb[ir] - z_emb[jr]),
+                        0.5 * (z_ir - z_jr),
                         e_anti_u,
-                        0.5 * (charges[ir] - charges[jr])[:, None],
-                        (phi_scaled[ir] - phi_scaled[jr])[:, None],
+                        0.5 * (q_ir - q_jr)[:, None],
+                        (phi_ir - phi_jr)[:, None],
                     ),
                     dim=-1,
                 )

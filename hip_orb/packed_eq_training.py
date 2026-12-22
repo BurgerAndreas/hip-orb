@@ -581,6 +581,61 @@ def equivariant_packed_loss(
     clean_teacher_eckart: bool = False,
 ) -> tuple[torch.Tensor, dict]:
     """Compute physics-aligned block + multi-block coherent HVP/torque loss without dense matrices."""
+    use_fused = (
+        os.environ.get("HIP_ORB_FUSED_LOSS", "1") != "0"
+        and not clean_teacher_eckart
+        and loss_mode in ("composite", "mass_charbonnier")
+        and pred_blocks.is_cuda
+        and pred_blocks.dtype == torch.float32
+        and pred_diag.dtype == torch.float32
+        and upper.dtype == torch.float32
+        and rotation.shape == (3, 3)
+        and rotation.dtype == torch.float32
+        and not (torch.is_grad_enabled() and rotation.requires_grad)
+        and "sizes_gpu" in indices
+    )
+    if use_fused:
+        from hip_orb.cartesian_kernels import fused_equivariant_composite_loss
+
+        need_hvp = loss_mode != "mass_charbonnier" and (lambda_rot > 0.0 or lambda_hvp > 0.0)
+        if need_hvp:
+            q_modes = build_coherent_test_modes(
+                positions, masses, indices["node_owner"], n_mols, step_seed=step_seed
+            )
+            inv_sm = masses.to(dtype=torch.float32).clamp_min(1.0).rsqrt()
+            u_tilde = inv_sm[:, None, None] * q_modes.to(torch.float32)
+        else:
+            u_tilde = None
+        tot_t, blk_t, rot_t, hvp_t, raw_rmse_t = fused_equivariant_composite_loss(
+            pred_blocks,
+            pred_diag,
+            upper,
+            rotation,
+            masses,
+            indices,
+            n_mols,
+            u_tilde=u_tilde,
+            charb_eps=charb_eps,
+            hvp_eps=hvp_eps,
+            lambda_rot=lambda_rot,
+            lambda_hvp=lambda_hvp,
+        )
+        if sync_metrics:
+            return tot_t, {
+                "loss": float(tot_t.detach()),
+                "block_loss": float(blk_t.detach()),
+                "rot_loss": float(rot_t.detach()) if need_hvp else 0.0,
+                "hvp_loss": float(hvp_t.detach()) if need_hvp else 0.0,
+                "raw_block_rmse": float(raw_rmse_t.detach()),
+            }
+        return tot_t, {
+            "loss": tot_t.detach(),
+            "block_loss": blk_t.detach(),
+            "rot_loss": rot_t.detach(),
+            "hvp_loss": hvp_t.detach(),
+            "raw_block_rmse": raw_rmse_t.detach(),
+        }
+
     target_blocks = rotate_hessians(upper[indices["pair_upper"]], rotation)
     target_diag = rotate_hessians(upper[indices["diag_upper"]], rotation)
     if clean_teacher_eckart:
@@ -1051,10 +1106,10 @@ def main() -> None:
     parser.add_argument("--compile-backbone", action="store_true", help="torch.compile frozen OrbMol-v2 GNS backbone")
     parser.add_argument("--compile-head", action="store_true", help="torch.compile pure-PyTorch head submodules")
 
-    # DataLoader & batching settings
-    parser.add_argument("--batch-max-atoms", type=int, default=1152)
-    parser.add_argument("--batch-size", type=int, default=40)
-    parser.add_argument("--max-hessian-elements", type=int, default=4_000_000)
+    # DataLoader & batching settings (None -> hardware-aware defaults: 1536/56/4.5M on L40S sm_89, 1152/40/4.0M elsewhere)
+    parser.add_argument("--batch-max-atoms", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--max-hessian-elements", type=int, default=None)
     parser.add_argument("--batch-window-shards", type=int, default=16)
     parser.add_argument("--min-atoms", type=int, default=2)
     parser.add_argument("--max-atoms", type=int, default=350)
@@ -1105,6 +1160,16 @@ def main() -> None:
     else:
         dist = None
         device = torch.device(args.device)
+
+    from hip_orb.cartesian_kernels import is_sm89
+
+    on_sm89 = device.type == "cuda" and is_sm89(device)
+    if args.batch_max_atoms is None:
+        args.batch_max_atoms = 1536 if on_sm89 else 1152
+    if args.batch_size is None:
+        args.batch_size = 56 if on_sm89 else 40
+    if args.max_hessian_elements is None:
+        args.max_hessian_elements = 4_500_000 if on_sm89 else 4_000_000
 
     if rank == 0:
         args.output.mkdir(parents=True, exist_ok=True)

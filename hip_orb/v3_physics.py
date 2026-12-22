@@ -11,6 +11,7 @@ import math
 import torch
 from torch.nn import functional as F
 
+from hip_orb.cartesian_kernels import unique_index_select
 from hip_orb.equivariant_head import poly_envelope
 
 
@@ -465,32 +466,100 @@ def born_huang_assemble_blocks(
     xyz = torch.arange(3, device=device, dtype=torch.long)
 
     def _run_molecule_subset(mol_mask_atom: torch.Tensor | None, k_cols: int, local_idx: torch.Tensor) -> torch.Tensor:
-        v_basis = torch.zeros((n_total, 3, k_cols), device=device, dtype=work_dtype)
         if mol_mask_atom is None:
-            active_atoms = torch.arange(n_total, device=device, dtype=torch.long)
-        else:
-            active_atoms = torch.nonzero(mol_mask_atom, as_tuple=False).reshape(-1)
-        if active_atoms.numel() == 0:
-            return v_basis
-        la = local_idx[active_atoms]
-        # Set v_basis[a, alpha, 3 * la + alpha] = 1.0
-        for alpha in range(3):
-            v_basis[active_atoms, alpha, 3 * la + alpha] = 1.0
-        return born_huang_matvec(
-            v_basis,
-            read_ir,
-            read_jr,
-            read_ur,
-            kappa,
-            star_geom,
-            s_perp,
-            ang_g_ij=ang_g_ij,
-            ang_g_ji=ang_g_ji,
-            ang_lambda=ang_lambda,
-        )
+            v_basis = torch.zeros((n_total, 3, k_cols), device=device, dtype=work_dtype)
+            if n_total == 0:
+                return v_basis
+            all_atoms = torch.arange(n_total, device=device, dtype=torch.long)
+            la = local_idx
+            for alpha in range(3):
+                v_basis[all_atoms, alpha, 3 * la + alpha] = 1.0
+            return born_huang_matvec(
+                v_basis,
+                read_ir,
+                read_jr,
+                read_ur,
+                kappa,
+                star_geom,
+                s_perp,
+                ang_g_ij=ang_g_ij,
+                ang_g_ji=ang_g_ji,
+                ang_lambda=ang_lambda,
+            )
 
-    # Fast single-pass when all molecules have n <= 96 (or batch has <= 2 molecules)
-    if n_max <= 96 or len(sizes) <= 2:
+        active_atoms = torch.nonzero(mol_mask_atom, as_tuple=False).reshape(-1)
+        n_sub = int(active_atoms.numel())
+        if n_sub == 0:
+            return torch.zeros((0, 3, k_cols), device=device, dtype=work_dtype)
+
+        # Induced subgraph compaction: evaluate ONLY on the active subset's atoms and edges
+        # instead of allocating (n_total, 3, k_cols) and running over all P_read / P_star edges.
+        atom_remap = torch.full((n_total,), -1, device=device, dtype=torch.long)
+        atom_remap[active_atoms] = torch.arange(n_sub, device=device, dtype=torch.long)
+
+        v_sub = torch.zeros((n_sub, 3, k_cols), device=device, dtype=work_dtype)
+        sub_arange = torch.arange(n_sub, device=device, dtype=torch.long)
+        la = local_idx.index_select(0, active_atoms)
+        for alpha in range(3):
+            v_sub[sub_arange, alpha, 3 * la + alpha] = 1.0
+
+        read_sub = torch.nonzero(mol_mask_atom.index_select(0, read_ir), as_tuple=False).reshape(-1)
+        sub_ir = atom_remap.index_select(0, read_ir.index_select(0, read_sub))
+        sub_jr = atom_remap.index_select(0, read_jr.index_select(0, read_sub))
+        sub_ur = read_ur.index_select(0, read_sub)
+        sub_kappa = unique_index_select(kappa, read_sub)
+
+        if star_geom.star_i.numel() > 0:
+            star_keep = torch.nonzero(
+                mol_mask_atom.index_select(0, star_geom.star_i), as_tuple=False
+            ).reshape(-1)
+        else:
+            star_keep = read_sub.new_empty((0,))
+
+        if star_keep.numel() > 0:
+            sub_star_geom = StarEckartGeometry(
+                n_sub,
+                atom_remap.index_select(0, star_geom.star_i.index_select(0, star_keep)),
+                atom_remap.index_select(0, star_geom.star_j.index_select(0, star_keep)),
+                star_geom.star_d_ij.index_select(0, star_keep),
+                star_geom.star_w.index_select(0, star_keep),
+                star_geom.inv_inertia.index_select(0, active_atoms),
+            )
+            sub_s_perp = unique_index_select(s_perp, star_keep)
+            sub_ang_g_ij = unique_index_select(ang_g_ij, star_keep) if ang_g_ij is not None else None
+            sub_ang_g_ji = unique_index_select(ang_g_ji, star_keep) if ang_g_ji is not None else None
+            sub_ang_lam = unique_index_select(ang_lambda, active_atoms) if ang_lambda is not None else None
+        else:
+            z_l = read_sub.new_empty((0,))
+            sub_star_geom = StarEckartGeometry(
+                n_sub,
+                z_l,
+                z_l,
+                torch.empty((0, 3), device=device, dtype=torch.float64),
+                torch.empty(0, device=device, dtype=torch.float64),
+                star_geom.inv_inertia.index_select(0, active_atoms),
+            )
+            sub_s_perp = s_perp.new_empty((0, 3, 3))
+            sub_ang_g_ij = None
+            sub_ang_g_ji = None
+            sub_ang_lam = None
+
+        return born_huang_matvec(
+            v_sub,
+            sub_ir,
+            sub_jr,
+            sub_ur,
+            sub_kappa,
+            sub_star_geom,
+            sub_s_perp,
+            ang_g_ij=sub_ang_g_ij,
+            ang_g_ji=sub_ang_g_ji,
+            ang_lambda=sub_ang_lam,
+        ), active_atoms, atom_remap
+
+    # Single vectorized pass unless an outlier macromolecule (n_max > 180) shares a large batch
+    # (n_total * n_max > 220,000), where a 2-bucket split avoids padding small molecules to 3 * n_max.
+    if n_max <= 180 or len(sizes) <= 2 or (n_total * n_max <= 220_000):
         hv_all = _run_molecule_subset(None, 3 * n_max, local_atom)
         # Diagonal block H_{aa}[row, col] = (H e_{a, col})[a, row]
         col_diag = 3 * local_atom[:, None] + xyz[None, :]  # (N, 3)
@@ -502,38 +571,41 @@ def born_huang_assemble_blocks(
             off_out = torch.gather(hv_all[i_all], 2, col_j[:, None, :].expand(i_all.numel(), 3, 3))
         return off_out.to(orig_dtype), diag_out.to(orig_dtype), star_geom, star_sub
 
-    # Two-bucket split when 1-2 large molecules (n > 96) share a batch with many small molecules (n <= 96)
     mol_sizes_per_atom = sizes_t[node_owner]
-    small_atom_mask = mol_sizes_per_atom <= 96
+    small_atom_mask = mol_sizes_per_atom <= 128
     if bool(small_atom_mask.any()):
-        n_small_max = max(n for n in sizes if n <= 96)
-        hv_s = _run_molecule_subset(small_atom_mask, 3 * n_small_max, local_atom)
-        s_atoms = torch.nonzero(small_atom_mask, as_tuple=False).reshape(-1)
-        col_d_s = 3 * local_atom[s_atoms][:, None] + xyz[None, :]
-        d_s = torch.gather(hv_s[s_atoms], 2, col_d_s[:, None, :].expand(s_atoms.numel(), 3, 3))
-        diag_out[s_atoms] = 0.5 * (d_s + d_s.transpose(-1, -2))
+        n_small_max = max(n for n in sizes if n <= 128)
+        hv_s, s_atoms, s_remap = _run_molecule_subset(small_atom_mask, 3 * n_small_max, local_atom)
+        col_d_s = 3 * local_atom.index_select(0, s_atoms)[:, None] + xyz[None, :]
+        d_s = torch.gather(hv_s, 2, col_d_s[:, None, :].expand(s_atoms.numel(), 3, 3))
+        diag_out.index_copy_(0, s_atoms, 0.5 * (d_s + d_s.transpose(-1, -2)))
         if i_all.numel() > 0:
-            s_pairs = torch.nonzero(small_atom_mask[i_all], as_tuple=False).reshape(-1)
+            s_pairs = torch.nonzero(small_atom_mask.index_select(0, i_all), as_tuple=False).reshape(-1)
             if s_pairs.numel() > 0:
-                ip = i_all[s_pairs]
-                jp = j_all[s_pairs]
-                col_jp = 3 * local_atom[jp][:, None] + xyz[None, :]
-                off_out[s_pairs] = torch.gather(hv_s[ip], 2, col_jp[:, None, :].expand(s_pairs.numel(), 3, 3))
+                ip_loc = s_remap.index_select(0, i_all.index_select(0, s_pairs))
+                jp = j_all.index_select(0, s_pairs)
+                col_jp = 3 * local_atom.index_select(0, jp)[:, None] + xyz[None, :]
+                off_s = torch.gather(
+                    hv_s.index_select(0, ip_loc), 2, col_jp[:, None, :].expand(s_pairs.numel(), 3, 3)
+                )
+                off_out.index_copy_(0, s_pairs, off_s)
 
     large_atom_mask = ~small_atom_mask
     if bool(large_atom_mask.any()):
-        hv_l = _run_molecule_subset(large_atom_mask, 3 * n_max, local_atom)
-        l_atoms = torch.nonzero(large_atom_mask, as_tuple=False).reshape(-1)
-        col_d_l = 3 * local_atom[l_atoms][:, None] + xyz[None, :]
-        d_l = torch.gather(hv_l[l_atoms], 2, col_d_l[:, None, :].expand(l_atoms.numel(), 3, 3))
-        diag_out[l_atoms] = 0.5 * (d_l + d_l.transpose(-1, -2))
+        hv_l, l_atoms, l_remap = _run_molecule_subset(large_atom_mask, 3 * n_max, local_atom)
+        col_d_l = 3 * local_atom.index_select(0, l_atoms)[:, None] + xyz[None, :]
+        d_l = torch.gather(hv_l, 2, col_d_l[:, None, :].expand(l_atoms.numel(), 3, 3))
+        diag_out.index_copy_(0, l_atoms, 0.5 * (d_l + d_l.transpose(-1, -2)))
         if i_all.numel() > 0:
-            l_pairs = torch.nonzero(large_atom_mask[i_all], as_tuple=False).reshape(-1)
+            l_pairs = torch.nonzero(large_atom_mask.index_select(0, i_all), as_tuple=False).reshape(-1)
             if l_pairs.numel() > 0:
-                ip = i_all[l_pairs]
-                jp = j_all[l_pairs]
-                col_jp = 3 * local_atom[jp][:, None] + xyz[None, :]
-                off_out[l_pairs] = torch.gather(hv_l[ip], 2, col_jp[:, None, :].expand(l_pairs.numel(), 3, 3))
+                ip_loc = l_remap.index_select(0, i_all.index_select(0, l_pairs))
+                jp = j_all.index_select(0, l_pairs)
+                col_jp = 3 * local_atom.index_select(0, jp)[:, None] + xyz[None, :]
+                off_l = torch.gather(
+                    hv_l.index_select(0, ip_loc), 2, col_jp[:, None, :].expand(l_pairs.numel(), 3, 3)
+                )
+                off_out.index_copy_(0, l_pairs, off_l)
 
     return off_out.to(orig_dtype), diag_out.to(orig_dtype), star_geom, star_sub
 
@@ -568,8 +640,8 @@ def contract_q2_symmetric_blocks(
     if p_cf == 0:
         return hp.new_zeros((0, 3, 3), dtype=torch.float32)
 
-    hi = hp[cf_i].float()  # (P, 12, C)
-    hj = hp[cf_j].float()
+    hi = hp.index_select(0, cf_i).float()  # (P, 12, C)
+    hj = hp.index_select(0, cf_j).float()
     xi = hi[:, :9, :].permute(0, 2, 1).reshape(p_cf, c, 3, 3)
     xj = hj[:, :9, :].permute(0, 2, 1).reshape(p_cf, c, 3, 3)
     pi = hi[:, 9:12, :].permute(0, 2, 1)  # (P, C, 3)
@@ -738,46 +810,111 @@ def sparse_local_charge_flux_hessian_blocks(
             k_pair = k_const * inv_r_all  # (P_all,)
             u_pair = (k_const * inv_r_all * inv_r_all * inv_r_all)[:, None] * dvec_all  # k * (x_i - x_j) / r^3
 
-        def _eval_subset(atom_mask: torch.Tensor | None, k_cols: int) -> torch.Tensor:
-            v_basis = pos.new_zeros((n_total, 3, k_cols))
+        def _eval_subset(atom_mask: torch.Tensor | None, k_cols: int):
             if atom_mask is None:
+                v_basis = pos.new_zeros((n_total, 3, k_cols))
                 act = torch.arange(n_total, device=device, dtype=torch.long)
-            else:
-                act = torch.nonzero(atom_mask, as_tuple=False).reshape(-1)
-            if act.numel() == 0:
-                return v_basis
-            la = local_atom[act]
-            for alpha in range(3):
-                v_basis[act, alpha, 3 * la + alpha] = 1.0
+                for alpha in range(3):
+                    v_basis[act, alpha, 3 * local_atom + alpha] = 1.0
+                dq = local_charge_flux_dq(
+                    v_basis, cf_i, cf_j, q_ij, q_ji, star_geom=star_geom, cf_in_star_idx=cf_in_star_idx
+                )
+                psi = pos.new_zeros((n_total, k_cols))
+                hv = pos.new_zeros((n_total, 3, k_cols))
+                if i_all.numel() > 0:
+                    dqi = dq.index_select(0, i_all)
+                    dqj = dq.index_select(0, j_all)
+                    qi = q_all.index_select(0, i_all)
+                    qj = q_all.index_select(0, j_all)
+                    psi.index_add_(0, i_all, k_pair[:, None] * dqj)
+                    psi.index_add_(0, j_all, k_pair[:, None] * dqi)
 
-            # 1. dq = J_q @ V in (N, K) — O(P_cf * K)
+                    dv_b = v_basis.index_select(0, j_all) - v_basis.index_select(0, i_all)
+                    dv_dot = (u_pair[:, :, None] * dv_b).sum(dim=1)
+                    psi.index_add_(0, i_all, qj[:, None] * dv_dot)
+                    psi.index_add_(0, j_all, qi[:, None] * dv_dot)
+
+                    w_p = (dqi * qj[:, None] + dqj * qi[:, None])[:, None, :] * u_pair[:, :, None]
+                    hv.index_add_(0, j_all, w_p)
+                    hv.index_add_(0, i_all, -w_p)
+                hv = hv + local_charge_flux_adj(
+                    psi, cf_i, cf_j, q_ij, q_ji, star_geom=star_geom, cf_in_star_idx=cf_in_star_idx
+                )
+                return hv
+
+            act = torch.nonzero(atom_mask, as_tuple=False).reshape(-1)
+            n_sub = int(act.numel())
+            if n_sub == 0:
+                return pos.new_zeros((0, 3, k_cols)), act, act
+            remap = torch.full((n_total,), -1, device=device, dtype=torch.long)
+            remap[act] = torch.arange(n_sub, device=device, dtype=torch.long)
+
+            v_sub = pos.new_zeros((n_sub, 3, k_cols))
+            sub_ar = torch.arange(n_sub, device=device, dtype=torch.long)
+            la = local_atom.index_select(0, act)
+            for alpha in range(3):
+                v_sub[sub_ar, alpha, 3 * la + alpha] = 1.0
+
+            cf_keep = torch.nonzero(atom_mask.index_select(0, cf_i), as_tuple=False).reshape(-1)
+            sub_cf_i = remap.index_select(0, cf_i.index_select(0, cf_keep))
+            sub_cf_j = remap.index_select(0, cf_j.index_select(0, cf_keep))
+            sub_q_ij = unique_index_select(q_ij, cf_keep)
+            sub_q_ji = unique_index_select(q_ji, cf_keep)
+
+            sub_star_geom = None
+            sub_cf_in_star = None
+            if star_geom is not None and cf_in_star_idx is not None:
+                if star_geom.star_i.numel() > 0:
+                    st_keep = torch.nonzero(
+                        atom_mask.index_select(0, star_geom.star_i), as_tuple=False
+                    ).reshape(-1)
+                else:
+                    st_keep = cf_keep.new_empty((0,))
+                if st_keep.numel() > 0:
+                    st_remap = torch.full(
+                        (int(star_geom.star_i.numel()),), -1, device=device, dtype=torch.long
+                    )
+                    st_remap[st_keep] = torch.arange(st_keep.numel(), device=device, dtype=torch.long)
+                    sub_star_geom = StarEckartGeometry(
+                        n_sub,
+                        remap.index_select(0, star_geom.star_i.index_select(0, st_keep)),
+                        remap.index_select(0, star_geom.star_j.index_select(0, st_keep)),
+                        star_geom.star_d_ij.index_select(0, st_keep),
+                        star_geom.star_w.index_select(0, st_keep),
+                        star_geom.inv_inertia.index_select(0, act),
+                    )
+                    sub_cf_in_star = st_remap.index_select(0, cf_in_star_idx.index_select(0, cf_keep))
+
             dq = local_charge_flux_dq(
-                v_basis, cf_i, cf_j, q_ij, q_ji, star_geom=star_geom, cf_in_star_idx=cf_in_star_idx
+                v_sub,
+                sub_cf_i,
+                sub_cf_j,
+                sub_q_ij,
+                sub_q_ji,
+                star_geom=sub_star_geom,
+                cf_in_star_idx=sub_cf_in_star,
             )
 
-            # 2. psi = K_Coul @ dq + G_phi @ V, and hv_G = G_phi^T @ dq over intra-molecule pairs (i_all, j_all)
-            psi = pos.new_zeros((n_total, k_cols))
-            hv = pos.new_zeros((n_total, 3, k_cols))
+            psi = pos.new_zeros((n_sub, k_cols))
+            hv = pos.new_zeros((n_sub, 3, k_cols))
             if i_all.numel() > 0:
-                if atom_mask is None:
-                    ii, jj = i_all, j_all
-                    kp, up = k_pair, u_pair
-                else:
-                    pm = atom_mask[i_all]
-                    p_idx = torch.nonzero(pm, as_tuple=False).reshape(-1)
-                    ii, jj = i_all[p_idx], j_all[p_idx]
-                    kp, up = k_pair[p_idx], u_pair[p_idx]
-
-                if ii.numel() > 0:
-                    dqi = dq[ii]
-                    dqj = dq[jj]
-                    qi = q_all[ii]
-                    qj = q_all[jj]
+                p_idx = torch.nonzero(atom_mask.index_select(0, i_all), as_tuple=False).reshape(-1)
+                if p_idx.numel() > 0:
+                    ii_g = i_all.index_select(0, p_idx)
+                    jj_g = j_all.index_select(0, p_idx)
+                    ii = remap.index_select(0, ii_g)
+                    jj = remap.index_select(0, jj_g)
+                    kp = unique_index_select(k_pair, p_idx)
+                    up = unique_index_select(u_pair, p_idx)
+                    dqi = dq.index_select(0, ii)
+                    dqj = dq.index_select(0, jj)
+                    qi = q_all.index_select(0, ii_g)
+                    qj = q_all.index_select(0, jj_g)
                     psi.index_add_(0, ii, kp[:, None] * dqj)
                     psi.index_add_(0, jj, kp[:, None] * dqi)
 
-                    dv_b = v_basis[jj] - v_basis[ii]  # (P_sub, 3, K)
-                    dv_dot = (up[:, :, None] * dv_b).sum(dim=1)  # (P_sub, K)
+                    dv_b = v_sub.index_select(0, jj) - v_sub.index_select(0, ii)
+                    dv_dot = (up[:, :, None] * dv_b).sum(dim=1)
                     psi.index_add_(0, ii, qj[:, None] * dv_dot)
                     psi.index_add_(0, jj, qi[:, None] * dv_dot)
 
@@ -785,13 +922,18 @@ def sparse_local_charge_flux_hessian_blocks(
                     hv.index_add_(0, jj, w_p)
                     hv.index_add_(0, ii, -w_p)
 
-            # 3. hv += J_q^T @ psi — O(P_cf * K)
             hv = hv + local_charge_flux_adj(
-                psi, cf_i, cf_j, q_ij, q_ji, star_geom=star_geom, cf_in_star_idx=cf_in_star_idx
+                psi,
+                sub_cf_i,
+                sub_cf_j,
+                sub_q_ij,
+                sub_q_ji,
+                star_geom=sub_star_geom,
+                cf_in_star_idx=sub_cf_in_star,
             )
-            return hv
+            return hv, act, remap
 
-        if n_max <= 96 or len(sizes) <= 2:
+        if n_max <= 180 or len(sizes) <= 2 or (n_total * n_max <= 220_000):
             hv_all = _eval_subset(None, 3 * n_max)
             col_d = 3 * local_atom[:, None] + xyz[None, :]
             d_raw = torch.gather(hv_all, 2, col_d[:, None, :].expand(n_total, 3, 3))
@@ -802,33 +944,39 @@ def sparse_local_charge_flux_hessian_blocks(
             return off_out.to(orig_dtype), diag_out.to(orig_dtype)
 
         mol_sz_atom = sizes_t[node_owner]
-        sm_mask = mol_sz_atom <= 96
+        sm_mask = mol_sz_atom <= 128
         if bool(sm_mask.any()):
-            n_sm_max = max(n for n in sizes if n <= 96)
-            hv_s = _eval_subset(sm_mask, 3 * n_sm_max)
-            sa = torch.nonzero(sm_mask, as_tuple=False).reshape(-1)
-            col_ds = 3 * local_atom[sa][:, None] + xyz[None, :]
-            ds = torch.gather(hv_s[sa], 2, col_ds[:, None, :].expand(sa.numel(), 3, 3))
-            diag_out[sa] = 0.5 * (ds + ds.transpose(-1, -2))
+            n_sm_max = max(n for n in sizes if n <= 128)
+            hv_s, sa, s_remap = _eval_subset(sm_mask, 3 * n_sm_max)
+            col_ds = 3 * local_atom.index_select(0, sa)[:, None] + xyz[None, :]
+            ds = torch.gather(hv_s, 2, col_ds[:, None, :].expand(sa.numel(), 3, 3))
+            diag_out.index_copy_(0, sa, 0.5 * (ds + ds.transpose(-1, -2)))
             if i_all.numel() > 0:
-                sp = torch.nonzero(sm_mask[i_all], as_tuple=False).reshape(-1)
+                sp = torch.nonzero(sm_mask.index_select(0, i_all), as_tuple=False).reshape(-1)
                 if sp.numel() > 0:
-                    ip, jp = i_all[sp], j_all[sp]
-                    col_jp = 3 * local_atom[jp][:, None] + xyz[None, :]
-                    off_out[sp] = torch.gather(hv_s[ip], 2, col_jp[:, None, :].expand(sp.numel(), 3, 3))
+                    ip_loc = s_remap.index_select(0, i_all.index_select(0, sp))
+                    jp = j_all.index_select(0, sp)
+                    col_jp = 3 * local_atom.index_select(0, jp)[:, None] + xyz[None, :]
+                    off_s = torch.gather(
+                        hv_s.index_select(0, ip_loc), 2, col_jp[:, None, :].expand(sp.numel(), 3, 3)
+                    )
+                    off_out.index_copy_(0, sp, off_s)
 
         lg_mask = ~sm_mask
         if bool(lg_mask.any()):
-            hv_l = _eval_subset(lg_mask, 3 * n_max)
-            la_idx = torch.nonzero(lg_mask, as_tuple=False).reshape(-1)
-            col_dl = 3 * local_atom[la_idx][:, None] + xyz[None, :]
-            dl = torch.gather(hv_l[la_idx], 2, col_dl[:, None, :].expand(la_idx.numel(), 3, 3))
-            diag_out[la_idx] = 0.5 * (dl + dl.transpose(-1, -2))
+            hv_l, la_idx, l_remap = _eval_subset(lg_mask, 3 * n_max)
+            col_dl = 3 * local_atom.index_select(0, la_idx)[:, None] + xyz[None, :]
+            dl = torch.gather(hv_l, 2, col_dl[:, None, :].expand(la_idx.numel(), 3, 3))
+            diag_out.index_copy_(0, la_idx, 0.5 * (dl + dl.transpose(-1, -2)))
             if i_all.numel() > 0:
-                lp = torch.nonzero(lg_mask[i_all], as_tuple=False).reshape(-1)
+                lp = torch.nonzero(lg_mask.index_select(0, i_all), as_tuple=False).reshape(-1)
                 if lp.numel() > 0:
-                    ip, jp = i_all[lp], j_all[lp]
-                    col_jp = 3 * local_atom[jp][:, None] + xyz[None, :]
-                    off_out[lp] = torch.gather(hv_l[ip], 2, col_jp[:, None, :].expand(lp.numel(), 3, 3))
+                    ip_loc = l_remap.index_select(0, i_all.index_select(0, lp))
+                    jp = j_all.index_select(0, lp)
+                    col_jp = 3 * local_atom.index_select(0, jp)[:, None] + xyz[None, :]
+                    off_l = torch.gather(
+                        hv_l.index_select(0, ip_loc), 2, col_jp[:, None, :].expand(lp.numel(), 3, 3)
+                    )
+                    off_out.index_copy_(0, lp, off_l)
 
         return off_out.to(orig_dtype), diag_out.to(orig_dtype)
