@@ -5,12 +5,12 @@ See [HIP.md](HIP.md) for details.
 
 ## OMol25 Frozen-Backbone Checkpoints (OrbMol-v2)
 
-The OMol25 Pure-Cartesian V2 (300k) checkpoints are hosted in [`andreasburger/hip`](https://huggingface.co/andreasburger/hip/tree/main/hip-orb/omol25) and preserve exact OrbMol-v2 energies and forces (zero energy/force drift):
+The OMol25 Pure-Cartesian V2 (1M) checkpoints are hosted in [`andreasburger/HIP-OrbMol-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-OrbMol-OMol25/tree/main/checkpoints) and preserve exact OrbMol-v2 energies and forces (zero energy/force drift):
 
-| Model | Description | Hugging Face path |
-|---|---|---|
-| **HIP-Orb-DFT** *(Recommended default)* | Pure-Cartesian Readout V2 (300k) + Stage-2 spectral $\omega$B97M-D4 DFT fine-tuned (`rw012_eig135`) + `RigidProjection` | `hip-orb/omol25/hip-orb-dft/head.pt` |
-| **HIP-Orb** | Pure-Cartesian Readout V2 (300k) Stage-1 OrbMol-v2 autograd Hessian surrogate (no DFT fine-tuning, EMA) | `hip-orb/omol25/hip-orb/head.pt` |
+| Model | Description | Hugging Face dataset path | SHA-256 |
+|---|---|---|---|
+| **HIP-Orb-DFT** *(Recommended default)* | Pure-Cartesian Readout V2 (1M) + Stage-2 spectral $\omega$B97M-D4 DFT fine-tuned (`rw012_eig135`) + `RigidProjection` | `checkpoints/hip-orb-dft/head.pt` | `0f9d0dd009ca11360eec933e3f9b50d9a5a5d004ce013dc4e411f870745f3cf5` |
+| **HIP-Orb** | Pure-Cartesian Readout V2 (1M) Stage-1 OrbMol-v2 autograd Hessian surrogate (no DFT fine-tuning, EMA) | `checkpoints/hip-orb/head.pt` | `26be0ebf4d212dac0132a03c3786ea40e78079a2cef1e634ee6669ea8d00a0d4` |
 
 ### Quickstart (Inference)
 
@@ -20,7 +20,11 @@ from huggingface_hub import hf_hub_download
 from hip_orb.cartesian_tensor_head import CartesianTensorHIPOrb
 from hip_orb.rigid_projection import RigidProjection
 
-head_path = hf_hub_download("andreasburger/hip", "hip-orb/omol25/hip-orb-dft/head.pt")
+head_path = hf_hub_download(
+    repo_id="andreasburger/HIP-OrbMol-OMol25",
+    filename="checkpoints/hip-orb-dft/head.pt",
+    repo_type="dataset",
+)
 saved = torch.load(head_path, map_location="cpu", weights_only=False)
 cfg = saved["head_config"]
 

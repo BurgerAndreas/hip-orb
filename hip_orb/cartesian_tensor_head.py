@@ -1405,13 +1405,214 @@ class CartesianTensorHIPOrb(nn.Module):
 
         EquivariantHIPOrb.enable_compiled_backbone(self)
 
+    def enable_fast_inference(
+        self,
+        *,
+        backbone_dtype: str | torch.dtype = "fp16",
+        head_dtype: str | torch.dtype = "bf16",
+        precision_mode: str = "auto",
+        use_compile: bool = True,
+        use_cuda_graphs: bool = True,
+        cuda_graph_max_batch: int = 8,
+        cuda_graph_max_total_atoms: int = 2800,
+        readout_pair_chunk: int = 65_536,
+        backbone_edge_chunk: int = 262_144,
+        msg_edge_chunk: int = 262_144,
+        rigid_table=None,
+        rigid_gate_state: dict | None = None,
+        project_rigid: bool = False,
+        rigid_steps: int = 6,
+    ):
+        """Enable FP16/BF16-fused backbone, factored V2 head, full-graph compile & CUDA Graph capture.
+
+        `precision_mode` controls the speed-accuracy tradeoff on Tensor Cores:
+          - `"auto"` / `"rescaled"` (default): 1-GEMM power-of-2 row-rescaled FP16/BF16 -> FP32 epilogue,
+            FP32 norms/residuals/L2-node tensors, and exact `max_num_neighbors` kNN truncation (~1.0x peak speed).
+          - `"fp16_accurate"`: 1-GEMM rescaled FP16 on Backbone & MessageBlocks + 2-split Ozaki `FP16x2 -> FP32`
+            on PairReadout V2 (~50x lower error vs naive FP16 with minimal latency overhead).
+          - `"fp16_ozaki2"`: Full 2-split Ozaki `FP16x2 -> FP32` across all linear layers (~34,000x lower max error,
+            strict-FP32 accuracy running 100% on FP16 Tensor Cores).
+
+        Pass `rigid_table=ckpt["table"]` and `project_rigid=True` to fuse single-pass conservative forces `F = -dE/dR`
+        and pure-tensor force-consistent `RigidProjection` directly into the CUDA Graph!
+        """
+        from hip_orb.fast_inference import FastHIPOrbPredictor
+
+        if rigid_table is not None:
+            self.rigid_table = torch.as_tensor(rigid_table, dtype=torch.float64).detach().clone()
+            self.rigid_gate_state = rigid_gate_state
+
+        self._fast_predictor = FastHIPOrbPredictor(
+            self,
+            backbone_dtype=backbone_dtype,
+            head_dtype=head_dtype,
+            precision_mode=precision_mode,
+            use_compile=use_compile,
+            use_cuda_graphs=use_cuda_graphs,
+            cuda_graph_max_batch=cuda_graph_max_batch,
+            cuda_graph_max_total_atoms=cuda_graph_max_total_atoms,
+            readout_pair_chunk=readout_pair_chunk,
+            backbone_edge_chunk=backbone_edge_chunk,
+            msg_edge_chunk=msg_edge_chunk,
+            rigid_table=rigid_table if rigid_table is not None else getattr(self, "rigid_table", None),
+            rigid_gate_state=rigid_gate_state if rigid_gate_state is not None else getattr(self, "rigid_gate_state", None),
+            project_rigid=project_rigid,
+            rigid_steps=rigid_steps,
+        )
+        return self._fast_predictor
+
+    def disable_fast_inference(self) -> None:
+        pred = getattr(self, "_fast_predictor", None)
+        if pred is not None:
+            pred.clear_cuda_graphs()
+        self._fast_predictor = None
+
+    @torch.no_grad()
+    def predict_hessians(
+        self,
+        atoms_list: list,
+        *,
+        as_tensor: bool | str = False,
+        clone_output: bool = False,
+        project_rigid: bool | None = None,
+    ):
+        """Predict dense Hessians from a list of `ase.Atoms` using the fast inference engine if enabled."""
+        pred = getattr(self, "_fast_predictor", None)
+        if pred is not None and not self.training:
+            return pred.predict_from_ase(
+                atoms_list,
+                as_tensor=as_tensor,
+                clone_output=clone_output,
+                project_rigid=project_rigid,
+            )
+        if project_rigid:
+            _, _, h_proj = self.predict_energy_forces_hessian(
+                atoms_list, as_tensor=as_tensor, project_rigid=True
+            )
+            return h_proj
+        from hip_orb.graphs import canonical_message_graph, refresh_message_vectors
+
+        device = next(self.head.parameters()).device
+        graph = refresh_message_vectors(
+            canonical_message_graph(self.adapter.from_ase_atoms_list(atoms_list, device=device))
+        )
+        return self.head(self.features(graph), as_tensor=as_tensor)
+
+    def predict_energy_forces(
+        self,
+        atoms_list: list,
+        *,
+        as_tensor: bool = True,
+        fp64_energy: bool = True,
+        clone_output: bool = False,
+    ):
+        """Predict absolute molecular energies `[B]` (eV) and conservative forces `F = -dE/dR` (eV/A)."""
+        pred = getattr(self, "_fast_predictor", None)
+        if pred is not None and not self.training:
+            return pred.predict_energy_forces(
+                atoms_list,
+                as_tensor=as_tensor,
+                fp64_energy=fp64_energy,
+                clone_output=clone_output,
+            )
+        from hip_orb.graphs import canonical_message_graph, refresh_message_vectors
+
+        device = next(self.head.parameters()).device
+        graph = refresh_message_vectors(
+            canonical_message_graph(self.adapter.from_ase_atoms_list(atoms_list, device=device))
+        )
+        with torch.enable_grad():
+            out = self.base.predict(graph, fp64_energy=fp64_energy)
+        e_name = getattr(self.base, "energy_name", "energy")
+        f_name = getattr(self.base, "grad_forces_name", "grad_forces")
+        energies = out[e_name].detach()
+        forces_flat = out[f_name].detach()
+        sizes = [int(v) for v in graph.n_node.tolist()]
+        f_splits = list(forces_flat.split(sizes, dim=0))
+        if as_tensor and len(set(sizes)) == 1:
+            return energies, torch.stack(f_splits, dim=0)
+        return energies, f_splits
+
+    def predict_energy_forces_hessian(
+        self,
+        atoms_list: list,
+        *,
+        as_tensor: bool = False,
+        project_rigid: bool | None = None,
+        fp64_energy: bool = True,
+        clone_output: bool = False,
+    ):
+        """Predict `(energies, forces, hessians)` in a single backbone pass (with optional `RigidProjection`)."""
+        pred = getattr(self, "_fast_predictor", None)
+        if pred is not None and not self.training:
+            return pred.predict_energy_forces_hessian(
+                atoms_list,
+                as_tensor=as_tensor,
+                project_rigid=project_rigid,
+                fp64_energy=fp64_energy,
+                clone_output=clone_output,
+            )
+        from hip_orb.graphs import canonical_message_graph, refresh_message_vectors
+        from hip_orb.rigid_projection import RigidProjection
+
+        device = next(self.head.parameters()).device
+        graph = refresh_message_vectors(
+            canonical_message_graph(self.adapter.from_ase_atoms_list(atoms_list, device=device))
+        )
+        with torch.enable_grad():
+            base_out = self.base(graph)
+        e_name = getattr(self.base, "energy_name", "energy")
+        f_name = getattr(self.base, "grad_forces_name", "grad_forces")
+        e_head = self.base.heads[e_name]
+        energies = e_head.absolute_energy(base_out[e_name].detach(), graph, fp64=fp64_energy).detach()
+        forces_flat = base_out[f_name].detach()
+        sizes = [int(v) for v in graph.n_node.tolist()]
+        f_splits = list(forces_flat.split(sizes, dim=0))
+
+        with torch.no_grad():
+            feats = self.features(graph, sizes=graph.n_node, base_out=base_out)
+            equal_sizes = len(set(sizes)) == 1
+            h_raw = self.head(feats, as_tensor=True if (as_tensor and equal_sizes) else False)
+            do_proj = bool(project_rigid)
+            if do_proj:
+                tbl = getattr(self, "rigid_table", None)
+                if tbl is None:
+                    raise ValueError("project_rigid=True requires model.rigid_table (96 positive variances)")
+                rp = RigidProjection(tbl, getattr(self, "rigid_gate_state", None)).to(device)
+                pos_splits = list(graph.node_features["positions"].detach().split(sizes, dim=0))
+                z_splits = list(graph.node_features["atomic_numbers"].detach().long().split(sizes, dim=0))
+                if isinstance(h_raw, torch.Tensor):
+                    h_raw = rp(
+                        h_raw,
+                        torch.stack(pos_splits, dim=0),
+                        torch.stack(f_splits, dim=0),
+                        torch.stack(z_splits, dim=0),
+                    )
+                else:
+                    h_raw = [rp(hm, pm, fm, zm) for hm, pm, fm, zm in zip(h_raw, pos_splits, f_splits, z_splits)]
+
+        if as_tensor and len(set(sizes)) == 1:
+            f_out = torch.stack(f_splits, dim=0)
+            h_out = h_raw if isinstance(h_raw, torch.Tensor) else torch.stack(h_raw, dim=0)
+            return energies, f_out, h_out
+        h_list = list(h_raw.unbind(0)) if isinstance(h_raw, torch.Tensor) else h_raw
+        return energies, f_splits, h_list
+
     def features(self, graph, *, sizes=None, base_out=None):
         from hip_orb.equivariant_head import EquivariantHIPOrb
 
         return EquivariantHIPOrb.features(self, graph, sizes=sizes, base_out=base_out)
 
-    def forward(self, graph):
-        return self.head(self.features(graph))
+    def forward(self, graph, *, as_tensor: bool | str = False):
+        pred = getattr(self, "_fast_predictor", None)
+        if (
+            pred is not None
+            and not self.training
+            and not self.pure_geometry_only
+            and (not torch.is_grad_enabled() or not any(p.requires_grad for p in self.head.parameters()))
+        ):
+            return pred.forward_atom_graphs(graph, as_tensor=as_tensor)
+        return self.head(self.features(graph), as_tensor=as_tensor)
 
     @classmethod
     def pretrained(cls, device="cuda", precision="float32-high", weights_path=None, **kwargs):

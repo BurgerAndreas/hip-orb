@@ -655,7 +655,7 @@ class _CSRCartesianMPFn(torch.autograd.Function):
 def csr_cartesian_mp(
     U: torch.Tensor, V: torch.Tensor, G: torch.Tensor, edge_u: torch.Tensor, csr: BidirectionalCSR
 ) -> torch.Tensor:
-    if U.is_cuda and U.dtype in (torch.float32, torch.bfloat16):
+    if U.is_cuda and U.dtype in (torch.float32, torch.bfloat16, torch.float16):
         return _CSRCartesianMPFn.apply(U, V, G, edge_u, csr)
     return _csr_cartesian_mp_eager(U, V, G, edge_u, csr)
 
@@ -2093,7 +2093,7 @@ class _CartesianUndirPairInvariantsV2Fn(torch.autograd.Function):
 def cartesian_undir_pair_invariants_v2(
     H: torch.Tensor, pair_i: torch.Tensor, pair_j: torch.Tensor, pair_u: torch.Tensor, csr: BidirectionalCSR
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if H.is_cuda and H.dtype in (torch.float32, torch.bfloat16):
+    if H.is_cuda and H.dtype in (torch.float32, torch.bfloat16, torch.float16):
         return _CartesianUndirPairInvariantsV2Fn.apply(H, pair_i, pair_j, pair_u, csr)
     return _cartesian_undir_pair_invariants_v2_eager(H, pair_i, pair_j, pair_u)
 
@@ -3331,7 +3331,7 @@ def cartesian_undir_pair_cf_v2(
     cf_u: torch.Tensor,
     csr: BidirectionalCSR,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if H.is_cuda and H.dtype in (torch.float32, torch.bfloat16):
+    if H.is_cuda and H.dtype in (torch.float32, torch.bfloat16, torch.float16):
         return _CartesianUndirPairCFV2Fn.apply(H, W_cf, cf_i, cf_j, cf_u, csr)
     return _cartesian_undir_pair_cf_v2_eager(H, W_cf, cf_i, cf_j, cf_u)
 
@@ -3517,8 +3517,8 @@ def csr_cat_edge_traces(
 ) -> torch.Tensor:
     if (
         edge_cond.is_cuda
-        and edge_cond.dtype in (torch.float32, torch.bfloat16)
-        and tr_node.dtype in (torch.float32, torch.bfloat16)
+        and edge_cond.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        and tr_node.dtype in (torch.float32, torch.bfloat16, torch.float16)
     ):
         return _CSRCatEdgeTracesFn.apply(edge_cond, tr_node, src, dst, csr)
     return torch.cat((edge_cond, tr_node[src], tr_node[dst]), dim=-1)
@@ -4397,7 +4397,7 @@ def cartesian_undir_pair_block_v2_split(
     p = int(pair_i.numel())
     if p == 0:
         return H.new_empty((0, 3, 3), dtype=torch.float32)
-    if H.is_cuda and H.dtype in (torch.float32, torch.bfloat16):
+    if H.is_cuda and H.dtype in (torch.float32, torch.bfloat16, torch.float16):
         return _CartesianUndirPairBlockV2SplitFn.apply(H, w_sym, w_asym, pair_i, pair_j, pair_u, csr)
     w_a, w_b = w_asym.chunk(2, dim=0)
     return _cartesian_undir_pair_block_v2_eager(
