@@ -283,6 +283,34 @@ def configure_mode(model: CartesianTensorHIPOrb, mode: str) -> None:
             rigid_gate_state=gate_st,
             project_rigid=_is_proj_mode(mode),
         )
+    elif mode in ("fast_fp8_accurate_cudagraph", "fast_fp8_accurate_proj_cudagraph", "fast_ef_fp8_accurate_cudagraph"):
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.set_float32_matmul_precision("highest")
+        model.enable_fast_inference(
+            backbone_dtype="fp8",
+            head_dtype="fp8",
+            precision_mode="fp8_accurate",
+            use_compile=True,
+            use_cuda_graphs=True,
+            rigid_table=tbl,
+            rigid_gate_state=gate_st,
+            project_rigid=_is_proj_mode(mode),
+        )
+    elif mode in ("fast_fp8_ozaki3_cudagraph", "fast_fp8_ozaki3_proj_cudagraph", "fast_ef_fp8_ozaki3_cudagraph"):
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.set_float32_matmul_precision("highest")
+        model.enable_fast_inference(
+            backbone_dtype="fp8",
+            head_dtype="fp8",
+            precision_mode="fp8_ozaki3",
+            use_compile=True,
+            use_cuda_graphs=True,
+            rigid_table=tbl,
+            rigid_gate_state=gate_st,
+            project_rigid=_is_proj_mode(mode),
+        )
     elif mode == "fast_bf16_bf16_cudagraph":
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True

@@ -20,6 +20,7 @@ except ImportError:
     )
 
 from hip_orb.cartesian_tensor_head import CartesianTensorHIPOrb
+from hip_orb.chunked_hvp import predict_cartesian_hvp
 from hip_orb.fast_inference import (
     FastHIPOrbPredictor,
     _select_gemm_tile_config,
@@ -29,7 +30,9 @@ from hip_orb.fast_inference import (
     fast_rigid_project_equal,
     fused_assemble_equal_dense,
     get_gpu_arch,
+    supports_native_fp8,
 )
+from hip_orb.pme_hvp import pme_coulomb_and_cf_hvp, pme_electrostatics
 from hip_orb.graphs import canonical_message_graph, refresh_message_vectors
 from hip_orb.metrics import rotate_hessians
 from hip_orb.rigid_projection import RigidProjection
@@ -185,6 +188,15 @@ def test_multi_arch_tile_schedules_and_smem_bounds():
                 smem_90 = st90 * (4 * bm90 * bk90 + w_bytes90)
                 assert bm90 >= 64 and wp90 in (4, 8), f"sm90 must satisfy Hopper wgmma (BM>=64, warps in 4/8)"
                 assert smem_90 <= 229376, f"sm90 smem {smem_90} B exceeds Hopper 224 KB budget"
+
+        # Verify native FP8 Ozaki-3 tile invariants (BLOCK_K in {32, 64}, sm89 <= 64 KB, sm90 BM >= 64)
+        for m, n, k in test_shapes:
+            bm8, bn8, bk8, st8, wp8, _ = _select_gemm_tile_config("sm89", m, n, k, is_ozaki2=True, is_fp8=True)
+            assert bk8 in (32, 64) and wp8 in (4, 8)
+            assert st8 * (4 * bm8 * bk8 + 3 * bk8 * bn8) <= 65536
+            bm9, bn9, bk9, st9, wp9, _ = _select_gemm_tile_config("sm90", m, n, k, is_ozaki2=True, is_fp8=True)
+            assert bk9 in (32, 64) and bm9 >= 64 and wp9 in (4, 8)
+            assert st9 * (4 * bm9 * bk9 + 3 * bk9 * bn9) <= 229376
     finally:
         if prev_arch is None:
             os.environ.pop("HIP_ORB_FORCE_ARCH", None)
@@ -871,6 +883,255 @@ def test_cuda_graph_capture_and_overflow_recapture():
     rel_hp_cg_oz = float((hp_cg_oz - hp_ref_gpu).norm() / hp_ref_gpu.norm())
     assert rel_hp_cg_oz < 1e-4, f"CUDA Graph single-pass (E, F, H + RigidProjection) error: {rel_hp_cg_oz}"
 
+    # 8. Bucketed static-shape CUDA Graph capture & replay on RAGGED molecular batches!
+    a5 = Atoms(numbers=mols[1].numbers[:5], positions=mols[1].positions[:5])
+    a5.info.update(charge=0, spin=1)
+    a6 = Atoms(numbers=mols[0].numbers[:6], positions=mols[0].positions[:6] + 0.12)
+    a6.info.update(charge=-1, spin=2)
+    rag_batch_1 = [a5, mols[0], a6]  # sizes [5, 8, 6] -> bucket (B=3, N=16)
+
+    a7 = Atoms(numbers=mols[1].numbers[:7], positions=mols[1].positions[:7] - 0.08)
+    a7.info.update(charge=1, spin=1)
+    a4 = Atoms(numbers=mols[0].numbers[:4], positions=mols[0].positions[:4])
+    a4.info.update(charge=0, spin=1)
+    rag_batch_2 = [a7, a4, mols[1]]  # sizes [7, 4, 8] -> REUSES exact same bucket (B=3, N=16)!
+
+    model.disable_fast_inference()
+    e_r1_ref, f_r1_ref, hp_r1_ref = model.predict_energy_forces_hessian(rag_batch_1, project_rigid=True)
+    e_r2_ref, f_r2_ref, hp_r2_ref = model.predict_energy_forces_hessian(rag_batch_2, project_rigid=True)
+
+    pred_rag = model.enable_fast_inference(
+        backbone_dtype="fp16",
+        head_dtype="fp16",
+        precision_mode="fp16_ozaki2",
+        use_compile=True,
+        use_cuda_graphs=True,
+        use_ragged_bucket_graphs=True,
+        rigid_table=table,
+        project_rigid=True,
+    )
+    e_r1, f_r1, hp_r1 = model.predict_energy_forces_hessian(rag_batch_1, project_rigid=True, clone_output=True)
+    assert (3, 16, True) in pred_rag._efh_graph_cache
+    n_graphs_before = len(pred_rag._efh_graph_cache)
+    e_r2, f_r2, hp_r2 = model.predict_energy_forces_hessian(rag_batch_2, project_rigid=True, clone_output=True)
+    assert len(pred_rag._efh_graph_cache) == n_graphs_before, "Expected ragged batch 2 to reuse (3, 16, True) CUDAGraph!"
+    assert float((e_r1 - e_r1_ref).abs().max().item()) < 3e-4
+    assert float((e_r2 - e_r2_ref).abs().max().item()) < 3e-4
+    for fm, fm_ref, hm, hm_ref in zip(f_r1 + f_r2, f_r1_ref + f_r2_ref, hp_r1 + hp_r2, hp_r1_ref + hp_r2_ref):
+        assert float((fm - fm_ref).abs().max().item()) < 3e-4
+        assert float((hm - hm_ref).norm() / hm_ref.norm()) < 1e-4
+
+    # 9. Native Hopper/Ada `FP8` (`fp8_ozaki3` & `fp8_accurate`) CUDA Graph verification (plus sm80 fallback!)
+    pred_fp8 = model.enable_fast_inference(
+        backbone_dtype="fp8",
+        head_dtype="fp8",
+        precision_mode="fp8_ozaki3",
+        use_compile=True,
+        use_cuda_graphs=True,
+        rigid_table=table,
+        project_rigid=True,
+    )
+    if supports_native_fp8(h_ref.device):
+        assert pred_fp8.bb_lin_mode == "fp8_ozaki3" and pred_fp8.ro_lin_mode == "fp8_ozaki3"
+    else:
+        assert pred_fp8.bb_lin_mode == "fp16_ozaki2" and pred_fp8.ro_lin_mode == "fp16_ozaki2"
+    _ = model.predict_energy_forces_hessian(mols, as_tensor=True, project_rigid=True)
+    e_fp8, f_fp8, hp_fp8 = model.predict_energy_forces_hessian(
+        mols, as_tensor=True, project_rigid=True, clone_output=True
+    )
+    assert float((e_fp8 - e_ref_gpu).abs().max().item()) < 5e-3
+    assert float((f_fp8 - f_ref_gpu).abs().max().item()) < 5e-3
+    rel_hp_fp8 = float((hp_fp8 - hp_ref_gpu).norm() / hp_ref_gpu.norm())
+    assert rel_hp_fp8 < 5e-3, f"FP8 Ozaki-3 RigidProjection error vs strict FP32: {rel_hp_fp8}"
+
+    pred_fp8_acc = model.enable_fast_inference(
+        backbone_dtype="fp8",
+        head_dtype="fp8",
+        precision_mode="fp8_accurate",
+        use_compile=True,
+        use_cuda_graphs=True,
+        rigid_table=table,
+        project_rigid=True,
+    )
+    if supports_native_fp8(h_ref.device):
+        assert pred_fp8_acc.msg_lin_mode == "fp8_ozaki2" and pred_fp8_acc.ro_lin_mode == "fp8_ozaki3"
+    _ = model.predict_energy_forces(mols, as_tensor=True)
+    e_fp8a, f_fp8a = model.predict_energy_forces(mols, as_tensor=True, clone_output=True)
+    assert float((e_fp8a - e_ref_gpu).abs().max().item()) < 5e-3
+    assert float((f_fp8a - f_ref_gpu).abs().max().item()) < 5e-3
+
+
+def test_ragged_buckets_streamed_subbatching_fp8_fallback_and_fused_hvp():
+    """Verify all 4 next-frontier optimizations:
+      1. Zero-leakage bucketed static-shape ragged batches (`Z=0` dummy padding) across H, (E, F), (E, F, H+proj), & AtomGraphs
+      2. Fused multi-arch Tensor-Core `predict_cartesian_hvp` (single-probe & multi-probe) + Triton Order-6 B-spline PME HVP
+      3. Streamed `dynamic_atom_budget` molecule-tile sub-batching for sub-8 GiB `B=128` inference
+      4. `fp8_ozaki3` / `fp8_accurate` mode resolution & graceful fallback on CPU / `sm_80`
+    """
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    model = _build_tiny_v2_model(dev)
+    if dev == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = False
+    table = torch.linspace(0.8, 3.2, 96, dtype=torch.float64)
+    model.rigid_table = table.clone()
+    mols = _sample_molecules()
+
+    # --- 1. Zero-leakage Ragged Bucketed Padding (`Z = 0` dummy atoms) ---
+    a5 = Atoms(numbers=mols[1].numbers[:5], positions=mols[1].positions[:5])
+    a5.info.update(charge=0, spin=1)
+    a6 = Atoms(numbers=mols[0].numbers[:6], positions=mols[0].positions[:6] + 0.15)
+    a6.info.update(charge=-1, spin=2)
+    ragged = [a5, mols[0], a6]  # sizes [5, 8, 6] -> bucket N_pad = 16
+
+    # Ground-truth unpadded per-molecule evaluation
+    e_ind, f_ind, h_raw_ind, h_proj_ind = [], [], [], []
+    for m_a in ragged:
+        h_r = model.predict_hessians([m_a], as_tensor=False)[0]
+        e_r, f_r, hp_r = model.predict_energy_forces_hessian([m_a], as_tensor=False, project_rigid=True)
+        e_ind.append(e_r[0])
+        f_ind.append(f_r[0])
+        h_raw_ind.append(h_r)
+        h_proj_ind.append(hp_r[0])
+    e_ind_t = torch.stack(e_ind, dim=0)
+
+    model.enable_fast_inference(
+        backbone_dtype="fp32",
+        head_dtype="fp32",
+        use_compile=False,
+        use_cuda_graphs=False,
+        use_ragged_bucket_graphs=True,
+        rigid_table=table,
+        project_rigid=False,
+    )
+    h_rag_raw = model.predict_hessians(ragged, as_tensor=False)
+    e_rag_only, f_rag_only = model.predict_energy_forces(ragged)
+    e_rag_efh, f_rag_efh, h_rag_proj = model.predict_energy_forces_hessian(ragged, project_rigid=True)
+
+    # Also test `model(graph)` (`forward_atom_graphs`) on a ragged AtomGraphs!
+    g_rag = refresh_message_vectors(
+        canonical_message_graph(model.adapter.from_ase_atoms_list(ragged, device=dev))
+    )
+    with torch.no_grad():
+        h_rag_ag = model(g_rag, as_tensor=False)
+
+    torch.testing.assert_close(e_rag_only, e_ind_t, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(e_rag_efh, e_ind_t, atol=2e-5, rtol=2e-5)
+    for idx in range(len(ragged)):
+        torch.testing.assert_close(f_rag_only[idx], f_ind[idx], atol=3e-5, rtol=3e-5)
+        torch.testing.assert_close(f_rag_efh[idx], f_ind[idx], atol=3e-5, rtol=3e-5)
+        assert float((h_rag_raw[idx] - h_raw_ind[idx]).norm() / h_raw_ind[idx].norm()) < 2.5e-5
+        assert float((h_rag_ag[idx] - h_raw_ind[idx]).norm() / h_raw_ind[idx].norm()) < 2.5e-5
+        assert float((h_rag_proj[idx] - h_proj_ind[idx]).norm() / h_proj_ind[idx].norm()) < 2.5e-5
+
+    # --- 2. Streamed `dynamic_atom_budget` Sub-Batching (`B=4, N=8` with budget=10 -> 4 tiles of sub_b=1) ---
+    batch4 = [mols[0], mols[1], mols[0], mols[1]]
+    model.enable_fast_inference(
+        backbone_dtype="fp32",
+        head_dtype="fp32",
+        use_compile=False,
+        use_cuda_graphs=False,
+        dynamic_atom_budget=100_000,
+        rigid_table=table,
+        project_rigid=False,
+    )
+    h_unstreamed = model.predict_hessians(batch4, as_tensor=True)
+    e_unstreamed, f_unstreamed, hp_unstreamed = model.predict_energy_forces_hessian(
+        batch4, as_tensor=True, project_rigid=True
+    )
+
+    model.enable_fast_inference(
+        backbone_dtype="fp32",
+        head_dtype="fp32",
+        use_compile=False,
+        use_cuda_graphs=False,
+        dynamic_atom_budget=10,  # Forces 1-molecule streaming tiles!
+        rigid_table=table,
+        project_rigid=False,
+    )
+    h_streamed = model.predict_hessians(batch4, as_tensor=True)
+    h_streamed_packed = model.predict_hessians(batch4, as_tensor="packed")
+    e_streamed, f_streamed, hp_streamed = model.predict_energy_forces_hessian(
+        batch4, as_tensor=True, project_rigid=True
+    )
+    torch.testing.assert_close(h_streamed, h_unstreamed, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(h_streamed_packed, h_unstreamed.reshape(-1), atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(e_streamed, e_unstreamed, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(f_streamed, f_unstreamed, atol=5e-5, rtol=5e-5)
+    torch.testing.assert_close(hp_streamed, hp_unstreamed, atol=5e-5, rtol=5e-5)
+
+    # --- 3. Fused `predict_cartesian_hvp` (Single-Probe + Multi-Probe) & Triton PME B-Spline Spread/Gather ---
+    mol_hvp = mols[0]
+    model.enable_fast_inference(
+        backbone_dtype="fp16",
+        head_dtype="fp16",
+        precision_mode="fp16_ozaki2",
+        use_compile=False,
+        use_cuda_graphs=False,
+    )
+    h_dense = model.predict_hessians([mol_hvp], as_tensor=True)[0]  # (24, 24)
+    gen = torch.Generator().manual_seed(314)
+    v_multi = torch.randn((4, len(mol_hvp), 3), generator=gen, dtype=torch.float32).to(dev)
+    hv_ref_0 = (h_dense @ v_multi[0].reshape(-1)).reshape(len(mol_hvp), 3)
+    hv_ref_multi = (h_dense @ v_multi.reshape(4, -1).T).T.reshape(4, len(mol_hvp), 3)
+
+    hv_fast_0 = predict_cartesian_hvp(model, mol_hvp, v_multi[0], chunk_pairs=5, pme_threshold=1000)
+    hv_fast_multi = predict_cartesian_hvp(model, mol_hvp, v_multi, chunk_pairs=5, pme_threshold=1000)
+    assert float((hv_fast_0 - hv_ref_0).norm() / hv_ref_0.norm()) < 5e-5
+    assert float((hv_fast_multi - hv_ref_multi).norm() / hv_ref_multi.norm()) < 5e-5
+
+    # Exercise isolated-BC PME Order-6 B-spline spread/gather kernels directly (`pme_threshold=4`)!
+    hv_pme = predict_cartesian_hvp(
+        model, mol_hvp, v_multi[0], chunk_pairs=5, pme_threshold=4
+    )
+    rel_pme = float((hv_pme - hv_ref_0).norm() / hv_ref_0.norm())
+    assert rel_pme < 1e-3, f"PME HVP drifted from exact dense H @ v: {rel_pme}"
+
+    hv_pme_multi = predict_cartesian_hvp(
+        model, mol_hvp, v_multi, chunk_pairs=5, pme_threshold=4
+    )
+    rel_pme_m = float((hv_pme_multi - hv_ref_multi).norm() / hv_ref_multi.norm())
+    assert rel_pme_m < 1e-3, f"Multi-probe PME HVP drifted from exact dense H @ V: {rel_pme_m}"
+
+    # Direct analytical parity check of `pme_electrostatics` & `pme_coulomb_and_cf_hvp` vs O(N^2) Coulomb
+    pos_p = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.4, 0.2, -0.1], [-1.1, 1.3, 0.4], [2.5, -0.9, 0.7]],
+        device=dev,
+        dtype=torch.float32,
+    )
+    q_p = torch.tensor([0.35, -0.45, 0.25, -0.15], device=dev, dtype=torch.float32)
+    diff_p = pos_p[:, None, :] - pos_p[None, :, :]
+    dist_p = diff_p.norm(dim=-1)
+    off_p = ~torch.eye(4, device=dev, dtype=torch.bool)
+    inv_r = torch.where(off_p, 1.0 / dist_p.clamp_min(1e-8), torch.zeros_like(dist_p))
+    k_c = 14.3996
+    phi_exact = (k_c * inv_r) @ q_p
+    phi_exact = phi_exact - phi_exact.mean()
+    ef_exact = ((k_c * q_p[None, :] * (inv_r ** 3))[:, :, None] * diff_p).sum(dim=1)
+    phi_pme, ef_pme = pme_electrostatics(pos_p, q_p, k_c)
+    assert float((phi_pme.float() - phi_exact).abs().max().item()) < 2e-4
+    assert float(((ef_pme.float() - ef_exact).norm() / ef_exact.norm()).item()) < 2e-4
+
+    # --- 4. `fp8_ozaki3` / `fp8_accurate` Graceful Fallback on `sm_80` / CPU ---
+    prev_arch = os.environ.get("HIP_ORB_FORCE_ARCH")
+    try:
+        os.environ["HIP_ORB_FORCE_ARCH"] = "sm80"
+        assert not supports_native_fp8(dev)
+        pred_fb = model.enable_fast_inference(
+            backbone_dtype="fp8",
+            head_dtype="fp8",
+            precision_mode="fp8_ozaki3",
+            use_compile=False,
+            use_cuda_graphs=False,
+        )
+        assert pred_fb.bb_lin_mode == "fp16_ozaki2" and pred_fb.ro_lin_mode == "fp16_ozaki2"
+        h_fb = model.predict_hessians([mol_hvp], as_tensor=True)[0]
+        assert float((h_fb - h_dense).norm() / h_dense.norm()) < 1e-5
+    finally:
+        if prev_arch is None:
+            os.environ.pop("HIP_ORB_FORCE_ARCH", None)
+        else:
+            os.environ["HIP_ORB_FORCE_ARCH"] = prev_arch
+
 
 def main() -> None:
     """Standalone test runner for minimal evaluation containers without `pytest` installed."""
@@ -897,6 +1158,11 @@ def main() -> None:
             True,
         ),
         ("test_real_production_checkpoint_parity_cpu", test_real_production_checkpoint_parity_cpu, has_local_prod_ckpts),
+        (
+            "test_ragged_buckets_streamed_subbatching_fp8_fallback_and_fused_hvp",
+            test_ragged_buckets_streamed_subbatching_fp8_fallback_and_fused_hvp,
+            True,
+        ),
         (
             "test_cuda_graph_capture_and_overflow_recapture",
             test_cuda_graph_capture_and_overflow_recapture,

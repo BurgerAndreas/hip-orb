@@ -10,6 +10,153 @@ import math
 
 import torch
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ImportError:
+    from types import SimpleNamespace
+
+    _HAS_TRITON = False
+    triton = SimpleNamespace(jit=lambda fn: fn, cdiv=lambda x, y: (x + y - 1) // y)
+    tl = SimpleNamespace(constexpr=int)
+
+
+@triton.jit
+def _pme_bspline6_spread_kernel(
+    M0_ptr,
+    W0_ptr,
+    W1_ptr,
+    Q_ptr,
+    P_ptr,
+    GRID_ptr,
+    N_ATOMS,
+    GX,
+    GY,
+    GZ,
+    HAS_Q: tl.constexpr,
+    HAS_P: tl.constexpr,
+):
+    """Zero-workspace FP64 6x6x6 B-spline monopole + dipole spread across sm_80 / sm_89 / sm_90."""
+    a = tl.program_id(0).to(tl.int64)
+    kx = tl.program_id(1).to(tl.int64)
+    if a >= N_ATOMS:
+        return
+
+    offs_yz = tl.arange(0, 64).to(tl.int64)
+    mask = offs_yz < 36
+    ky = offs_yz // 6
+    kz = offs_yz % 6
+
+    m0x = tl.load(M0_ptr + a * 3 + 0).to(tl.int64)
+    m0y = tl.load(M0_ptr + a * 3 + 1).to(tl.int64)
+    m0z = tl.load(M0_ptr + a * 3 + 2).to(tl.int64)
+
+    ix = ((m0x + kx) % GX) * (GY * GZ)
+    iy = ((m0y + ky) % GY) * GZ
+    iz = (m0z + kz) % GZ
+    flat_idx = ix + iy + iz
+
+    w_base = a * 18
+    wx = tl.load(W0_ptr + w_base + 0 * 6 + kx).to(tl.float64)
+    wy = tl.load(W0_ptr + w_base + 1 * 6 + ky, mask=mask, other=0.0).to(tl.float64)
+    wz = tl.load(W0_ptr + w_base + 2 * 6 + kz, mask=mask, other=0.0).to(tl.float64)
+
+    val = tl.zeros((64,), dtype=tl.float64)
+    if HAS_Q:
+        qa = tl.load(Q_ptr + a).to(tl.float64)
+        val = val + qa * (wx * wy * wz)
+    if HAS_P:
+        dwx = tl.load(W1_ptr + w_base + 0 * 6 + kx).to(tl.float64)
+        dwy = tl.load(W1_ptr + w_base + 1 * 6 + ky, mask=mask, other=0.0).to(tl.float64)
+        dwz = tl.load(W1_ptr + w_base + 2 * 6 + kz, mask=mask, other=0.0).to(tl.float64)
+        px = tl.load(P_ptr + a * 3 + 0).to(tl.float64)
+        py = tl.load(P_ptr + a * 3 + 1).to(tl.float64)
+        pz = tl.load(P_ptr + a * 3 + 2).to(tl.float64)
+        val = val + (
+            px * (dwx * wy * wz)
+            + py * (wx * dwy * wz)
+            + pz * (wx * wy * dwz)
+        )
+    tl.atomic_add(GRID_ptr + flat_idx, val, mask=mask)
+
+
+@triton.jit
+def _pme_bspline6_gather_kernel(
+    PSI_ptr,
+    M0_ptr,
+    W0_ptr,
+    W1_ptr,
+    W2_ptr,
+    V_ptr,
+    POT_ptr,
+    EFIELD_ptr,
+    HESSV_ptr,
+    N_ATOMS,
+    GX,
+    GY,
+    GZ,
+    WANT_FIELD: tl.constexpr,
+    WANT_HESS: tl.constexpr,
+):
+    """Single-pass 216-point B-spline gather fusing potential, electric field, and Hessian-vector contraction."""
+    a = tl.program_id(0).to(tl.int64)
+    if a >= N_ATOMS:
+        return
+
+    offs = tl.arange(0, 256).to(tl.int64)
+    mask = offs < 216
+    kx = offs // 36
+    rem = offs % 36
+    ky = rem // 6
+    kz = rem % 6
+
+    m0x = tl.load(M0_ptr + a * 3 + 0).to(tl.int64)
+    m0y = tl.load(M0_ptr + a * 3 + 1).to(tl.int64)
+    m0z = tl.load(M0_ptr + a * 3 + 2).to(tl.int64)
+
+    ix = ((m0x + kx) % GX) * (GY * GZ)
+    iy = ((m0y + ky) % GY) * GZ
+    iz = (m0z + kz) % GZ
+    psi = tl.load(PSI_ptr + ix + iy + iz, mask=mask, other=0.0).to(tl.float64)
+
+    w_base = a * 18
+    wx = tl.load(W0_ptr + w_base + 0 * 6 + kx, mask=mask, other=0.0).to(tl.float64)
+    wy = tl.load(W0_ptr + w_base + 1 * 6 + ky, mask=mask, other=0.0).to(tl.float64)
+    wz = tl.load(W0_ptr + w_base + 2 * 6 + kz, mask=mask, other=0.0).to(tl.float64)
+
+    pot = tl.sum(psi * (wx * wy * wz), axis=0)
+    tl.store(POT_ptr + a, pot)
+
+    if WANT_FIELD or WANT_HESS:
+        dwx = tl.load(W1_ptr + w_base + 0 * 6 + kx, mask=mask, other=0.0).to(tl.float64)
+        dwy = tl.load(W1_ptr + w_base + 1 * 6 + ky, mask=mask, other=0.0).to(tl.float64)
+        dwz = tl.load(W1_ptr + w_base + 2 * 6 + kz, mask=mask, other=0.0).to(tl.float64)
+        if WANT_FIELD:
+            gx_v = tl.sum(psi * (dwx * wy * wz), axis=0)
+            gy_v = tl.sum(psi * (wx * dwy * wz), axis=0)
+            gz_v = tl.sum(psi * (wx * wy * dwz), axis=0)
+            tl.store(EFIELD_ptr + a * 3 + 0, -gx_v)
+            tl.store(EFIELD_ptr + a * 3 + 1, -gy_v)
+            tl.store(EFIELD_ptr + a * 3 + 2, -gz_v)
+        if WANT_HESS:
+            d2wx = tl.load(W2_ptr + w_base + 0 * 6 + kx, mask=mask, other=0.0).to(tl.float64)
+            d2wy = tl.load(W2_ptr + w_base + 1 * 6 + ky, mask=mask, other=0.0).to(tl.float64)
+            d2wz = tl.load(W2_ptr + w_base + 2 * 6 + kz, mask=mask, other=0.0).to(tl.float64)
+            hxx = tl.sum(psi * (d2wx * wy * wz), axis=0)
+            hyy = tl.sum(psi * (wx * d2wy * wz), axis=0)
+            hzz = tl.sum(psi * (wx * wy * d2wz), axis=0)
+            hxy = tl.sum(psi * (dwx * dwy * wz), axis=0)
+            hxz = tl.sum(psi * (dwx * wy * dwz), axis=0)
+            hyz = tl.sum(psi * (wx * dwy * dwz), axis=0)
+            vx = tl.load(V_ptr + a * 3 + 0).to(tl.float64)
+            vy = tl.load(V_ptr + a * 3 + 1).to(tl.float64)
+            vz = tl.load(V_ptr + a * 3 + 2).to(tl.float64)
+            tl.store(HESSV_ptr + a * 3 + 0, hxx * vx + hxy * vy + hxz * vz)
+            tl.store(HESSV_ptr + a * 3 + 1, hxy * vx + hyy * vy + hyz * vz)
+            tl.store(HESSV_ptr + a * 3 + 2, hxz * vx + hyz * vy + hzz * vz)
+
 
 # 13 lexicographically positive half-shell 3D cell offsets (plus (0,0,0) handled separately)
 _HALF_SHELL_OFFSETS = (
@@ -302,6 +449,34 @@ def _spread_monopoles_and_dipoles(
     device = w0.device
     grid_flat = torch.zeros(gx * gy * gz, device=device, dtype=torch.float64)
     n = int(m0.shape[0])
+    if n == 0 or (q is None and p is None):
+        return grid_flat.reshape(gx, gy, gz)
+
+    if _HAS_TRITON and w0.is_cuda:
+        m0_c = m0.contiguous()
+        w0_c = w0.contiguous()
+        w1_c = w1.contiguous()
+        has_q = q is not None
+        has_p = p is not None
+        q_arg = q.contiguous() if has_q else grid_flat
+        p_arg = p.contiguous() if has_p else grid_flat
+        _pme_bspline6_spread_kernel[(n, 6)](
+            m0_c,
+            w0_c,
+            w1_c,
+            q_arg,
+            p_arg,
+            grid_flat,
+            n,
+            gx,
+            gy,
+            gz,
+            HAS_Q=has_q,
+            HAS_P=has_p,
+            num_warps=2,
+        )
+        return grid_flat.reshape(gx, gy, gz)
+
     offs = torch.arange(6, device=device, dtype=torch.int64)
     stride_x = gy * gz
     stride_y = gz
@@ -354,7 +529,38 @@ def _gather_potential_field_hessdiag(
 
     pot = torch.empty(n, device=device, dtype=torch.float64)
     efield = torch.empty((n, 3), device=device, dtype=torch.float64) if want_field else None
-    hess_v = torch.empty((n, 3), device=device, dtype=torch.float64) if (w2 is not None and v is not None) else None
+    want_hess = w2 is not None and v is not None
+    hess_v = torch.empty((n, 3), device=device, dtype=torch.float64) if want_hess else None
+    if n == 0:
+        return pot, efield, hess_v
+
+    if _HAS_TRITON and w0.is_cuda:
+        m0_c = m0.contiguous()
+        w0_c = w0.contiguous()
+        w1_c = w1.contiguous()
+        w2_arg = w2.contiguous() if (want_hess and w2 is not None) else w0_c
+        v_arg = v.contiguous() if (want_hess and v is not None) else pot
+        ef_arg = efield if efield is not None else pot
+        hv_arg = hess_v if hess_v is not None else pot
+        _pme_bspline6_gather_kernel[(n,)](
+            psi_flat.contiguous(),
+            m0_c,
+            w0_c,
+            w1_c,
+            w2_arg,
+            v_arg,
+            pot,
+            ef_arg,
+            hv_arg,
+            n,
+            gx,
+            gy,
+            gz,
+            WANT_FIELD=bool(want_field),
+            WANT_HESS=bool(want_hess),
+            num_warps=4,
+        )
+        return pot, efield, hess_v
 
     for a0 in range(0, n, atom_chunk):
         a1 = min(a0 + atom_chunk, n)

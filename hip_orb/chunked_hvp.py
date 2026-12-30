@@ -396,6 +396,101 @@ def _local_charge_flux_hvp_chunked(
     return hv_pol + hv_adj
 
 
+def build_large_molecular_graph(model, atoms, device=None):
+    """Linear-scaling O(N) non-periodic molecular `AtomGraphs` builder for macromolecules (`1k..200k+` atoms).
+
+    Bypasses `nvalchemiops.neighbor_list`'s `det(cell) != 0` failure on non-PBC macromolecules (`N > 2048`)
+    using `cell_list_radius_pairs`, exact per-sender `max_num_neighbors` truncation, and canonical `(s, r)` sort.
+    """
+    import numpy as np
+    from torch.nn import functional as F
+    from orb_models.common.atoms.batch.graph_batch import AtomGraphs
+    from hip_orb.pme_hvp import cell_list_radius_pairs
+
+    if bool(np.any(atoms.pbc)):
+        from hip_orb.graphs import canonical_message_graph, refresh_message_vectors
+
+        dev_m = torch.device(device) if device is not None else next(model.head.parameters()).device
+        return refresh_message_vectors(
+            canonical_message_graph(model.adapter.from_ase_atoms_list([atoms], device=dev_m))
+        )
+
+    dev = torch.device(device) if device is not None else next(model.head.parameters()).device
+    radius = float(getattr(model.adapter, "radius", 6.0) or 6.0)
+    max_nn = int(getattr(model.adapter, "max_num_neighbors", 120) or 120)
+
+    pos = torch.as_tensor(np.ascontiguousarray(atoms.positions, dtype=np.float32), device=dev, dtype=torch.float32)
+    z = torch.as_tensor(np.ascontiguousarray(atoms.numbers, dtype=np.int64), device=dev, dtype=torch.long)
+    n = int(pos.shape[0])
+
+    ui, uj = cell_list_radius_pairs(pos, radius)
+    if ui.numel() > 0:
+        bi = ui.long()
+        bj = uj.long()
+        raw_s = torch.cat((bi, bj), dim=0)
+        raw_r = torch.cat((bj, bi), dim=0)
+        if max_nn > 0 and n > max_nn + 1:
+            deg = torch.zeros(n, device=dev, dtype=torch.int32)
+            deg.scatter_add_(0, raw_s, torch.ones_like(raw_s, dtype=torch.int32))
+            if bool((deg > max_nn).any()):
+                raw_d = (pos.index_select(0, raw_r) - pos.index_select(0, raw_s)).norm(dim=-1)
+                m_dir = int(raw_s.numel())
+                d_bits = raw_d.float().clamp_min(0.0).view(torch.int32).to(torch.int64)
+                key_sd = (raw_s.to(torch.int64) << 32) | d_bits
+                order_sd = torch.argsort(key_sd, stable=True)
+                s_sd = raw_s.index_select(0, order_sd)
+                idx_sd = torch.arange(m_dir, device=dev, dtype=torch.int64)
+                is_first = torch.cat((idx_sd.new_ones(1, dtype=torch.bool), s_sd[1:] != s_sd[:-1]), dim=0)
+                grp_start = torch.cummax(torch.where(is_first, idx_sd, idx_sd.new_zeros(1)), dim=0).values
+                kept = order_sd.masked_select((idx_sd - grp_start) < max_nn)
+                raw_s = raw_s.index_select(0, kept)
+                raw_r = raw_r.index_select(0, kept)
+        perm = torch.argsort(raw_s * n + raw_r, stable=True)
+        senders = raw_s.index_select(0, perm)
+        receivers = raw_r.index_select(0, perm)
+    else:
+        senders = torch.empty(0, device=dev, dtype=torch.long)
+        receivers = torch.empty(0, device=dev, dtype=torch.long)
+
+    e_cnt = int(senders.numel())
+    vecs = pos.index_select(0, receivers) - pos.index_select(0, senders) if e_cnt > 0 else pos.new_empty((0, 3))
+    q_val = float(atoms.info.get("charge", 0.0))
+    s_val = float(atoms.info.get("spin", atoms.info.get("mult", 1.0)))
+
+    g = AtomGraphs(
+        senders=senders,
+        receivers=receivers,
+        n_node=torch.tensor([n], device=dev, dtype=torch.long),
+        n_edge=torch.tensor([e_cnt], device=dev, dtype=torch.long),
+        node_features={
+            "positions": pos,
+            "atomic_numbers": z,
+            "atomic_numbers_embedding": F.one_hot(z.clamp(0, 117), num_classes=118).to(torch.float32),
+            "atom_identity": torch.arange(n, device=dev, dtype=torch.long),
+        },
+        edge_features={
+            "vectors": vecs,
+            "unit_shifts": torch.zeros((e_cnt, 3), device=dev, dtype=torch.float32),
+        },
+        system_features={
+            "cell": torch.zeros((1, 3, 3), device=dev, dtype=torch.float32),
+            "pbc": torch.zeros((1, 3), device=dev, dtype=torch.bool),
+            "total_charge": torch.tensor([q_val], device=dev, dtype=torch.float32),
+            "spin_multiplicity": torch.tensor([s_val], device=dev, dtype=torch.float32),
+        },
+        node_targets={},
+        edge_targets={},
+        system_targets={},
+        fix_atoms=None,
+        tags=None,
+        radius=radius,
+        max_num_neighbors=torch.tensor([max_nn], device=dev, dtype=torch.long),
+        system_id=None,
+    )
+    g._hip_known_molecular = True
+    return g
+
+
 @torch.no_grad()
 def predict_cartesian_hvp(
     model,
@@ -409,7 +504,13 @@ def predict_cartesian_hvp(
     pme_threshold: int = 4096,
     return_diagnostics: bool = False,
 ):
-    """Matrix-free O(N + chunk_pairs) HVP for CartesianTensorHIPOrb using fused CSR Triton kernels."""
+    """Matrix-free O(N + chunk_pairs) HVP for CartesianTensorHIPOrb using fused CSR Triton kernels.
+
+    Automatically accelerates backbone, banded <7 A message passing, and chunked <12 A Readout V2
+    with multi-architecture (`sm80` / `sm89` / `sm90`) fused Tensor-Core kernels (`rescaled`,
+    `fp16_accurate`, `fp16_ozaki2`, or `fp8_ozaki3`) whenever `model.enable_fast_inference(...)`
+    is active! Supports both single probe `(N, 3)` / `(3N,)` and multi-probe `(K, N, 3)` / `(K, 3N)`.
+    """
     from hip_orb.cartesian_kernels import (
         build_bidirectional_csr,
         cartesian_pair_contract,
@@ -418,6 +519,10 @@ def predict_cartesian_hvp(
     from hip_orb.equivariant_head import poly_envelope
     from hip_orb.zbl import zbl_pair_blocks
 
+    if not hasattr(graph, "node_features") and hasattr(graph, "positions"):
+        dev_m = next(model.head.parameters()).device
+        graph = build_large_molecular_graph(model, graph, device=dev_m)
+
     _check_model(model, graph)
     head = model.head
     pos = graph.node_features["positions"].detach()
@@ -425,32 +530,96 @@ def predict_cartesian_hvp(
     n = len(pos)
     device = pos.device
     dtype = pos.dtype
-    v64 = torch.as_tensor(direction, device=device, dtype=torch.float64).reshape(n, 3)
 
-    k_layers = head.num_orb_layers
-    captured: list[torch.Tensor] = []
-    hooks = [
-        layer.register_forward_hook(lambda mod, inp, res: captured.append(res[0].detach()))
-        for layer in model.base.model.gnn_stacks[-k_layers:]
-    ]
-    try:
-        if n > 2000:
-            with bounded_backbone_mlps(model.base.model, rows=backbone_chunk_rows):
+    dir_t = torch.as_tensor(direction, device=device, dtype=torch.float64)
+    multi_probe = (dir_t.ndim == 3) or (dir_t.ndim == 2 and dir_t.shape != (n, 3) and dir_t.shape[1] == 3 * n)
+    if multi_probe:
+        k_probes = int(dir_t.shape[0])
+        v64_multi = dir_t.reshape(k_probes, n, 3)  # (K, N, 3)
+        v64_n3k = v64_multi.permute(1, 2, 0).contiguous()  # (N, 3, K)
+        v64 = v64_multi[0]
+    else:
+        k_probes = 1
+        v64 = dir_t.reshape(n, 3)
+        v64_multi = v64.unsqueeze(0)
+        v64_n3k = v64.unsqueeze(-1)
+
+    fast_pred = getattr(model, "_fast_predictor", None)
+    readout_v = int(getattr(head, "readout_version", 1))
+    born_huang = bool(getattr(head, "born_huang_basis", False))
+    cr_v2 = bool(getattr(head, "charge_response_v2", False))
+    use_fast = (
+        fast_pred is not None
+        and readout_v == 2
+        and not born_huang
+        and not cr_v2
+    )
+
+    tc = graph.system_features.get("total_charge")
+    sm = graph.system_features.get("spin_multiplicity")
+    q_sys = tc.to(device=device, dtype=torch.float32).reshape(1) if tc is not None else torch.zeros(1, device=device, dtype=torch.float32)
+    s_sys = sm.to(device=device, dtype=torch.float32).reshape(1) if sm is not None else torch.ones(1, device=device, dtype=torch.float32)
+    sizes_gpu = torch.tensor([n], device=device, dtype=torch.long)
+    node_owner = torch.zeros(n, device=device, dtype=torch.long)
+
+    if use_fast:
+        from hip_orb.fast_inference import (
+            _eval_packed_equiv_linear,
+            _eval_tc_linear,
+            _fast_equiv_rms_norm,
+            csr_mp_infer_op,
+            factored_head_gate_l0_silu_op,
+            get_gpu_arch,
+            undir_pair_block_v2_infer_op,
+            undir_pair_inv_v2_norm_infer_op,
+        )
+
+        bb_vecs = (
+            pos.index_select(0, graph.receivers) - pos.index_select(0, graph.senders)
+            if graph.senders.numel() > 0
+            else pos.new_empty((0, 3))
+        )
+        captured, edges_final, charges, e_atom = fast_pred.backbone.forward_core(
+            numbers,
+            graph.senders,
+            graph.receivers,
+            bb_vecs,
+            node_owner,
+            sizes_gpu,
+            q_sys,
+            s_sys,
+            allow_chunk=True,
+        )
+        constant = float(fast_pred.backbone.coulomb_constant)
+        sigma = fast_pred.backbone.coulomb_sigma
+    else:
+        k_layers = head.num_orb_layers
+        captured = []
+        hooks = [
+            layer.register_forward_hook(lambda mod, inp, res: captured.append(res[0].detach()))
+            for layer in model.base.model.gnn_stacks[-k_layers:]
+        ]
+        try:
+            if n > 2000:
+                with bounded_backbone_mlps(model.base.model, rows=backbone_chunk_rows):
+                    out = model.base.model(graph)
+            else:
                 out = model.base.model(graph)
-        else:
-            out = model.base.model(graph)
-        nodes_final = out["node_features"].detach()
-        edges_final = out["edge_features"].detach()
-        q_lat = model.base.heads["latent_charges"](nodes_final, graph)
-        ehead = model.base.heads[model.base.energy_name]
-        e_atom = ehead.normalizer.inverse(
-            ehead.mlp(torch.cat((nodes_final, q_lat), dim=-1)).squeeze(-1)
-        ).detach()
-        charges = q_lat.reshape(-1).detach()
-        del out, q_lat
-    finally:
-        for hk in hooks:
-            hk.remove()
+            nodes_final = out["node_features"].detach()
+            edges_final = out["edge_features"].detach()
+            q_lat = model.base.heads["latent_charges"](nodes_final, graph)
+            ehead = model.base.heads[model.base.energy_name]
+            e_atom = ehead.normalizer.inverse(
+                ehead.mlp(torch.cat((nodes_final, q_lat), dim=-1)).squeeze(-1)
+            ).detach()
+            charges = q_lat.reshape(-1).detach()
+            del out, q_lat
+        finally:
+            for hk in hooks:
+                hk.remove()
+        coulomb = model.base.coulomb_module
+        constant = float(coulomb.coulomb_constant)
+        sigma = coulomb.direct_coulomb_erf_damping_sigma
 
     if getattr(model, "pure_geometry_only", False):
         captured = [torch.zeros_like(x) for x in captured]
@@ -458,59 +627,62 @@ def predict_cartesian_hvp(
         charges = torch.zeros_like(charges)
         e_atom = torch.zeros_like(e_atom)
 
-    coulomb = model.base.coulomb_module
-    constant = float(coulomb.coulomb_constant)
-    sigma = coulomb.direct_coulomb_erf_damping_sigma
-
     if n >= pme_threshold:
         from hip_orb.pme_hvp import pme_electrostatics
 
         phi_c, efield = pme_electrostatics(pos, charges, constant)
     else:
         phi_c, efield = _electrostatics_chunked(pos, charges, constant)
-    phi_scaled = phi_c * 0.1
-    efield_scaled = efield * 0.1
-    efield_norm = efield_scaled.norm(dim=-1, keepdim=True)
 
-    nat_f = float(max(n, 1))
-    tc = graph.system_features.get("total_charge")
-    sm = graph.system_features.get("spin_multiplicity")
-    q_tot_val = (tc.to(device=device, dtype=dtype).reshape(-1)[0] / nat_f) if tc is not None else pos.new_zeros(())
-    s_tot_val = ((sm.to(device=device, dtype=dtype).reshape(-1)[0] - 1.0) / nat_f) if sm is not None else pos.new_zeros(())
+    if use_fast:
+        hi_fast = fast_pred.head_infer
+        h, z_emb, phi_scaled = hi_fast._init_node_state(
+            numbers, captured, charges, e_atom, phi_c, efield, node_owner, sizes_gpu, q_sys, s_sys
+        )
+        gated_edges = edges_final.float() * head.orb_edge_gate.float()
+        bb_proj = _eval_tc_linear(gated_edges, hi_fast.orb_edge_proj_pack)
+    else:
+        phi_scaled = phi_c * 0.1
+        efield_scaled = efield * 0.1
+        efield_norm = efield_scaled.norm(dim=-1, keepdim=True)
+        nat_f = float(max(n, 1))
+        q_tot_val = (tc.to(device=device, dtype=dtype).reshape(-1)[0] / nat_f) if tc is not None else pos.new_zeros(())
+        s_tot_val = ((sm.to(device=device, dtype=dtype).reshape(-1)[0] - 1.0) / nat_f) if sm is not None else pos.new_zeros(())
 
-    z_emb = head.atom_emb(numbers)
-    normed_orb = [
-        norm(x * head.orb_node_gates[li].to(x.dtype))
-        for li, (norm, x) in enumerate(zip(head.orb_node_norms, captured, strict=True))
-    ]
-    per_atom_e = e_atom.reshape(-1, 1) * 0.1
-    scalar_in = torch.cat(
-        (
-            z_emb,
-            *normed_orb,
-            charges[:, None],
-            per_atom_e,
-            phi_scaled[:, None],
-            efield_norm,
-            q_tot_val.expand(n, 1),
-            s_tot_val.expand(n, 1),
-        ),
-        dim=-1,
-    )
-    h0_init, ep_scale, e2_scale = head.node_init_mlp(scalar_in).chunk(3, dim=-1)
-    ee = efield_scaled[:, :, None] * efield_scaled[:, None, :]
-    ee_tr = (efield_scaled.square().sum(dim=-1) * (1.0 / 3.0))[:, None, None]
-    eye3 = torch.eye(3, device=device, dtype=dtype)[None]
-    ee_trless = (ee - ee_tr * eye3).reshape(n, 9)
-    x_init = ee_trless[:, :, None] * e2_scale[:, None, :]
-    x0 = x_init[:, 0:1, :] + h0_init[:, None, :]
-    x4 = x_init[:, 4:5, :] + h0_init[:, None, :]
-    x8 = x_init[:, 8:9, :] + h0_init[:, None, :]
-    p_init = efield_scaled[:, :, None] * ep_scale[:, None, :]
-    h = torch.cat((x0, x_init[:, 1:4, :], x4, x_init[:, 5:8, :], x8, p_init), dim=1)
+        z_emb = head.atom_emb(numbers)
+        normed_orb = [
+            norm(x * head.orb_node_gates[li].to(x.dtype))
+            for li, (norm, x) in enumerate(zip(head.orb_node_norms, captured, strict=True))
+        ]
+        per_atom_e = e_atom.reshape(-1, 1) * 0.1
+        scalar_in = torch.cat(
+            (
+                z_emb,
+                *normed_orb,
+                charges[:, None],
+                per_atom_e,
+                phi_scaled[:, None],
+                efield_norm,
+                q_tot_val.expand(n, 1),
+                s_tot_val.expand(n, 1),
+            ),
+            dim=-1,
+        )
+        h0_init, ep_scale, e2_scale = head.node_init_mlp(scalar_in).chunk(3, dim=-1)
+        ee = efield_scaled[:, :, None] * efield_scaled[:, None, :]
+        ee_tr = (efield_scaled.square().sum(dim=-1) * (1.0 / 3.0))[:, None, None]
+        eye3 = torch.eye(3, device=device, dtype=dtype)[None]
+        ee_trless = (ee - ee_tr * eye3).reshape(n, 9)
+        x_init = ee_trless[:, :, None] * e2_scale[:, None, :]
+        x0 = x_init[:, 0:1, :] + h0_init[:, None, :]
+        x4 = x_init[:, 4:5, :] + h0_init[:, None, :]
+        x8 = x_init[:, 8:9, :] + h0_init[:, None, :]
+        p_init = efield_scaled[:, :, None] * ep_scale[:, None, :]
+        h = torch.cat((x0, x_init[:, 1:4, :], x4, x_init[:, 5:8, :], x8, p_init), dim=1)
 
-    gated_edges = edges_final * head.orb_edge_gate.to(edges_final.dtype)
-    bb_proj = head.orb_edge_proj(head.orb_edge_norm(gated_edges))
+        gated_edges = edges_final * head.orb_edge_gate.to(edges_final.dtype)
+        bb_proj = head.orb_edge_proj(head.orb_edge_norm(gated_edges))
+
     bb_lookup = _edge_lookup(graph.senders, graph.receivers, n)
     bb_padded = (
         torch.cat((bb_proj, bb_proj.new_zeros((1, bb_proj.shape[-1]))), dim=0)
@@ -521,11 +693,11 @@ def predict_cartesian_hvp(
 
     def lookup_bb(a_idx: torch.Tensor, b_idx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if bb_padded is None or a_idx.numel() == 0:
-            return bb_proj.new_zeros((len(a_idx), 64)), torch.zeros(len(a_idx), device=device, dtype=dtype)
+            return bb_proj.new_zeros((len(a_idx), 64)), torch.zeros(len(a_idx), device=device, dtype=bb_proj.dtype)
         slot = bb_lookup(a_idx, b_idx)
         found = slot >= 0
         val = bb_padded[torch.where(found, slot, bb_len)]
-        return val, found.to(dtype)
+        return val, found.to(bb_proj.dtype)
 
     def build_common_scalars(s_idx: torch.Tensor, d_idx: torch.Tensor) -> torch.Tensor:
         e_fwd, pres_fwd = lookup_bb(s_idx, d_idx)
@@ -549,8 +721,6 @@ def predict_cartesian_hvp(
     msg_i, msg_j = _undirected_strict_radius_pairs(pos, head.msg_cutoff)
     num_msg_dir = 2 * len(msg_i)
     if num_msg_dir > 262144:
-        # Destination-sorted banded CSR streaming for large proteins (e.g. 13,212-atom 5CSC up to C=512+):
-        # avoids allocating full-protein m_cond and full-protein (E_msg, 8, C) gates at once!
         import triton
         from hip_orb.cartesian_kernels import _csr_mp_fwd_kernel
 
@@ -578,50 +748,153 @@ def predict_cartesian_hvp(
         m_env_s = poly_envelope(m_r_s, head.msg_cutoff)
 
         node_band = 1536
-        for block in head.blocks:
-            c_blk_w = block.channels
-            hn = block.norm(h).contiguous()
-            u_node = block.src_lin(hn).contiguous()
-            v_node = block.dst_lin(hn).contiguous()
-            tr_node = (hn[:, 0, :] + hn[:, 4, :] + hn[:, 8, :]) * (1.0 / 3.0)
-            agg = torch.zeros_like(u_node)
-            for d0 in range(0, n, node_band):
-                d1 = min(d0 + node_band, n)
-                e0 = int(dst_ptr_all[d0].item())
-                e1 = int(dst_ptr_all[d1].item())
-                m_b = e1 - e0
-                if m_b <= 0:
-                    continue
-                sb = m_src_s[e0:e1]
-                db = m_dst_s[e0:e1]
-                cond_b = torch.cat((head.msg_radial(m_r_s[e0:e1]), build_common_scalars(sb, db)), dim=-1)
-                g_in = torch.cat((cond_b, tr_node[sb], tr_node[db]), dim=-1)
-                sc = (m_env_s[e0:e1] * block.inv_sqrt_deg)[:, None, None].to(h.dtype)
-                gates_b = (block.edge_mlp(g_in).reshape(m_b, 8, c_blk_w) * sc).contiguous()
-                del cond_b, g_in
-
-                ptr_b = (dst_ptr_all[d0 : d1 + 1] - e0).contiguous()
-                eid_b = torch.arange(m_b, device=device, dtype=torch.int32)
-                src32_b = sb.to(torch.int32).contiguous()
-                agg_b = torch.zeros((d1 - d0, 12, c_blk_w), device=device, dtype=u_node.dtype)
-                _csr_mp_fwd_kernel[(d1 - d0, triton.cdiv(c_blk_w, 64))](
-                    u_node,
-                    v_node[d0:d1].contiguous(),
-                    gates_b,
-                    m_u_s[e0:e1].contiguous(),
-                    ptr_b,
-                    eid_b,
-                    src32_b,
-                    agg_b,
-                    C=c_blk_w,
-                    BLOCK_C=64,
-                    num_warps=2,
+        if use_fast:
+            hi_fast = fast_pred.head_infer
+            c_blk_w = hi_fast.channels
+            empty_act = m_src_s.new_empty((0,), dtype=torch.int32)
+            ffn_fn = getattr(hi_fast, "_compiled_node_ffn_dyn", None) or hi_fast._run_node_ffn
+            arch = get_gpu_arch(device) if device.type == "cuda" else "sm80"
+            bc_mp = 128 if c_blk_w >= 128 else 64
+            wp_mp = 4 if bc_mp == 128 else 2
+            st_mp = 2 if arch == "sm89" else 3
+            nc_mp = triton.cdiv(c_blk_w, bc_mp)
+            for bp in hi_fast.block_packs:
+                hn, s_n, _, _, _ = _fast_equiv_rms_norm(
+                    h, bp["norm_g0"], bp["norm_g1"], bp["norm_g2"], bp["norm_gp"], bp["norm_eps"], out_dtype=torch.float32
                 )
-                agg[d0:d1] = agg_b
-                del gates_b, agg_b, ptr_b, eid_b, src32_b
-            h = block.ffn(h + block.agg_lin(agg))
-            del hn, u_node, v_node, tr_node, agg
+                sd = _eval_packed_equiv_linear(hn, bp["sd_w"])
+                u_node = sd[:, :, :c_blk_w].contiguous()
+                v_node = sd[:, :, c_blk_w:].contiguous()
+                tr32 = s_n.squeeze(1)
+                s_tr = tr32.square().sum(dim=-1)
+                tr_proj = _eval_tc_linear(tr32, bp["w_tr_both"])
+                p_src = tr_proj[:, : 3 * c_blk_w]
+                p_dst = tr_proj[:, 3 * c_blk_w :]
+                agg = torch.zeros_like(u_node)
+                for d0 in range(0, n, node_band):
+                    d1 = min(d0 + node_band, n)
+                    e0 = int(dst_ptr_all[d0].item())
+                    e1 = int(dst_ptr_all[d1].item())
+                    m_b = e1 - e0
+                    if m_b <= 0:
+                        continue
+                    sb = m_src_s[e0:e1]
+                    db = m_dst_s[e0:e1]
+                    cond_b = torch.cat((head.msg_radial(m_r_s[e0:e1]), build_common_scalars(sb, db)), dim=-1).float()
+                    s_ec_b = cond_b.square().sum(dim=-1)
+                    ec_sub = _eval_tc_linear(cond_b, bp["ec_pack"])
+                    g_mid = factored_head_gate_l0_silu_op(
+                        ec_sub, s_ec_b, p_src, p_dst, s_tr, bp["gate_b0"],
+                        sb, db, empty_act, hi_fast.gate_inv_dim, bp["gate_eps"],
+                    )
+                    sc = (m_env_s[e0:e1].float() * bp["inv_sqrt_deg"])[:, None, None]
+                    gates_b = (_eval_tc_linear(g_mid, bp["gate_w1"]).reshape(m_b, 8, c_blk_w) * sc).contiguous()
+                    del cond_b, s_ec_b, ec_sub, g_mid
+
+                    ptr_b = (dst_ptr_all[d0 : d1 + 1] - e0).contiguous()
+                    eid_b = torch.arange(m_b, device=device, dtype=torch.int32)
+                    src32_b = sb.to(torch.int32).contiguous()
+                    agg_b = torch.zeros((d1 - d0, 12, c_blk_w), device=device, dtype=u_node.dtype)
+                    if device.type == "cuda":
+                        _csr_mp_fwd_kernel[((d1 - d0) * nc_mp,)](
+                            u_node,
+                            v_node[d0:d1].contiguous(),
+                            gates_b,
+                            m_u_s[e0:e1].contiguous(),
+                            ptr_b,
+                            eid_b,
+                            src32_b,
+                            agg_b,
+                            C=c_blk_w,
+                            BLOCK_C=bc_mp,
+                            C_FAST=True,
+                            NC_BLOCKS=nc_mp,
+                            num_warps=wp_mp,
+                            num_stages=st_mp,
+                        )
+                    else:
+                        agg_b = csr_mp_infer_op(
+                            u_node, v_node[d0:d1], gates_b, m_u_s[e0:e1],
+                            sb, db - d0, ptr_b, eid_b, src32_b,
+                        )
+                    agg[d0:d1] = agg_b
+                    del gates_b, agg_b, ptr_b, eid_b, src32_b
+                h = _eval_packed_equiv_linear(agg, bp["agg_w"], residual=h)
+                h = ffn_fn(h, bp)
+                del hn, sd, u_node, v_node, tr32, s_tr, tr_proj, p_src, p_dst, agg
+        else:
+            for block in head.blocks:
+                c_blk_w = block.channels
+                hn = block.norm(h).contiguous()
+                u_node = block.src_lin(hn).contiguous()
+                v_node = block.dst_lin(hn).contiguous()
+                tr_node = (hn[:, 0, :] + hn[:, 4, :] + hn[:, 8, :]) * (1.0 / 3.0)
+                agg = torch.zeros_like(u_node)
+                for d0 in range(0, n, node_band):
+                    d1 = min(d0 + node_band, n)
+                    e0 = int(dst_ptr_all[d0].item())
+                    e1 = int(dst_ptr_all[d1].item())
+                    m_b = e1 - e0
+                    if m_b <= 0:
+                        continue
+                    sb = m_src_s[e0:e1]
+                    db = m_dst_s[e0:e1]
+                    cond_b = torch.cat((head.msg_radial(m_r_s[e0:e1]), build_common_scalars(sb, db)), dim=-1)
+                    g_in = torch.cat((cond_b, tr_node[sb], tr_node[db]), dim=-1)
+                    sc = (m_env_s[e0:e1] * block.inv_sqrt_deg)[:, None, None].to(h.dtype)
+                    gates_b = (block.edge_mlp(g_in).reshape(m_b, 8, c_blk_w) * sc).contiguous()
+                    del cond_b, g_in
+
+                    ptr_b = (dst_ptr_all[d0 : d1 + 1] - e0).contiguous()
+                    eid_b = torch.arange(m_b, device=device, dtype=torch.int32)
+                    src32_b = sb.to(torch.int32).contiguous()
+                    agg_b = torch.zeros((d1 - d0, 12, c_blk_w), device=device, dtype=u_node.dtype)
+                    _csr_mp_fwd_kernel[(d1 - d0, triton.cdiv(c_blk_w, 64))](
+                        u_node,
+                        v_node[d0:d1].contiguous(),
+                        gates_b,
+                        m_u_s[e0:e1].contiguous(),
+                        ptr_b,
+                        eid_b,
+                        src32_b,
+                        agg_b,
+                        C=c_blk_w,
+                        BLOCK_C=64,
+                        num_warps=2,
+                    )
+                    agg[d0:d1] = agg_b
+                    del gates_b, agg_b, ptr_b, eid_b, src32_b
+                h = block.ffn(h + block.agg_lin(agg))
+                del hn, u_node, v_node, tr_node, agg
         del m_src_s, m_dst_s, m_r_s, m_u_s, m_env_s, dst_ptr_all, dst_counts
+    elif use_fast:
+        from hip_orb.fast_inference import build_dst_csr_inference
+
+        hi_fast = fast_pred.head_infer
+        if len(msg_i) > 0:
+            mi = msg_i.long()
+            mj = msg_j.long()
+            dm = pos[mj] - pos[mi]
+            rm = dm.norm(dim=-1)
+            um = dm / rm.clamp_min(1e-8).unsqueeze(-1)
+            m_src = torch.cat((mi, mj), dim=0)
+            m_dst = torch.cat((mj, mi), dim=0)
+            m_r = torch.cat((rm, rm), dim=0)
+            m_u = torch.cat((um, -um), dim=0)
+            m_env = poly_envelope(m_r, head.msg_cutoff)
+            m_cond = torch.cat((head.msg_radial(m_r), build_common_scalars(m_src, m_dst)), dim=-1)
+            dst_ptr, dst_eid, dst_src = build_dst_csr_inference(m_src, m_dst, n)
+        else:
+            m_src = m_dst = torch.empty(0, device=device, dtype=torch.long)
+            m_u = torch.empty((0, 3), device=device, dtype=torch.float32)
+            m_cond = torch.empty((0, hi_fast.msg_cond_dim), device=device, dtype=torch.float32)
+            m_env = torch.empty(0, device=device, dtype=torch.float32)
+            dst_ptr = torch.zeros(n + 1, device=device, dtype=torch.int32)
+            dst_eid = dst_src = torch.empty(0, device=device, dtype=torch.int32)
+        h = hi_fast._run_message_blocks(
+            h, m_src, m_dst, m_u, m_cond, m_env, dst_ptr, dst_eid, dst_src, allow_chunk=True
+        )
+        del m_src, m_dst, m_u, m_cond, m_env, dst_ptr, dst_eid, dst_src
     else:
         if len(msg_i) > 0:
             mi = msg_i.long()
@@ -651,10 +924,12 @@ def predict_cartesian_hvp(
     pair_i, pair_j = _undirected_strict_radius_pairs(pos, head.readout_cutoff)
     num_pairs = int(len(pair_i))
     pr = head.pair_readout
-    hp = pr.read_lin(pr.norm(h))
-    readout_v = int(getattr(head, "readout_version", 1))
-    born_huang = bool(getattr(head, "born_huang_basis", False))
-    cr_v2 = bool(getattr(head, "charge_response_v2", False))
+    if use_fast:
+        hi_fast = fast_pred.head_infer
+        hn_ro, _, _, _, _ = _fast_equiv_rms_norm(h, *hi_fast.ro_norm, out_dtype=torch.float32)
+        hp = _eval_packed_equiv_linear(hn_ro, hi_fast.ro_lin_w)
+    else:
+        hp = pr.read_lin(pr.norm(h))
     star_cutoff = max(head.msg_cutoff, head.charge_flux_cutoff)
     dummy_csr = build_bidirectional_csr(
         torch.empty(0, device=device, dtype=torch.long),
@@ -662,7 +937,7 @@ def predict_cartesian_hvp(
         n,
     )
 
-    hv_off = torch.zeros((n, 3), device=device, dtype=torch.float64)
+    hv_off_n3k = torch.zeros((n, 3, k_probes), device=device, dtype=torch.float64)
     row_sum64 = torch.zeros((n, 3, 3), device=device, dtype=torch.float64)
     cf_src_parts: list[torch.Tensor] = []
     cf_dst_parts: list[torch.Tensor] = []
@@ -673,6 +948,7 @@ def predict_cartesian_hvp(
     cf_qji_parts: list[torch.Tensor] = []
     cf_star_parts: list[torch.Tensor] = []
     eye_f32 = torch.eye(3, device=device, dtype=torch.float32)[None]
+    empty_act_ro = pair_i.new_empty((0,), dtype=torch.int32)
 
     star_geom = None
     h_ang = None
@@ -707,14 +983,14 @@ def predict_cartesian_hvp(
         )
         p_star = int(star_geom.star_i.numel())
         h_ang, ang_lam = pr.compute_angular_node_state(hp)
-        omega_bh = _star_omega_from_disp(star_geom, v64.unsqueeze(-1))
-        hv_bh = torch.zeros((n, 3, 1), device=device, dtype=torch.float64)
-        f_star_ij = torch.zeros((p_star, 3, 1), device=device, dtype=torch.float64)
-        f_star_ji = torch.zeros((p_star, 3, 1), device=device, dtype=torch.float64)
+        omega_bh = _star_omega_from_disp(star_geom, v64_n3k)
+        hv_bh = torch.zeros((n, 3, k_probes), device=device, dtype=torch.float64)
+        f_star_ij = torch.zeros((p_star, 3, k_probes), device=device, dtype=torch.float64)
+        f_star_ji = torch.zeros((p_star, 3, k_probes), device=device, dtype=torch.float64)
         m_ang = int(getattr(head, "num_angular_channels", 8))
         has_ang = bool(h_ang is not None and ang_lam is not None and m_ang > 0 and p_star > 0)
         if has_ang:
-            xi_ang = torch.zeros((n, m_ang, 1), device=device, dtype=torch.float64)
+            xi_ang = torch.zeros((n, m_ang, k_probes), device=device, dtype=torch.float64)
             g_star_ij = torch.empty((p_star, 3, m_ang), device=device, dtype=torch.float32)
             g_star_ji = torch.empty((p_star, 3, m_ang), device=device, dtype=torch.float32)
         star_cursor = 0
@@ -751,7 +1027,34 @@ def predict_cartesian_hvp(
                 ),
                 dim=-1,
             )
-            if born_huang:
+            if use_fast:
+                hi_fast = fast_pred.head_infer
+                inv_e, inv_o = undir_pair_inv_v2_norm_infer_op(
+                    hp, ci, cj, u_ij, empty_act_ro, hi_fast.ro_even_eps, hi_fast.ro_odd_eps
+                )
+                pair_mlps_fn = getattr(hi_fast, "_compiled_pair_mlps_dyn", None) or hi_fast._eval_pair_mlps_fast
+                direct, w_sym, w_asym, z_ij, z_ji = pair_mlps_fn(
+                    inv_e, inv_o, cond_even.float(), cond_odd.float()
+                )
+                b_undir = undir_pair_block_v2_infer_op(hp, w_sym, w_asym, ci, cj, u_ij) * hi_fast.b_scale
+                u32 = u_ij.float()
+                e2 = u32[:, :, None] * u32[:, None, :] - (1.0 / 3.0) * eye_f32
+                b_undir = b_undir + direct[:, 0, None, None] * eye_f32 + direct[:, 1, None, None] * e2
+                cf_data = None
+                if hi_fast.use_charge_flux and hi_fast.has_ro_cf:
+                    cf_sub = torch.nonzero(r_ij < head.charge_flux_cutoff, as_tuple=False).reshape(-1)
+                    if cf_sub.numel() > 0:
+                        cf_data = hi_fast._eval_cf_from_z(
+                            hp,
+                            z_ij.index_select(0, cf_sub),
+                            z_ji.index_select(0, cf_sub),
+                            ci.index_select(0, cf_sub),
+                            cj.index_select(0, cf_sub),
+                            r_ij.index_select(0, cf_sub),
+                            u_ij.index_select(0, cf_sub),
+                        )
+                ang_data = None
+            elif born_huang:
                 b_undir, cf_data, ang_data = pr.forward_projected_undirected(
                     hp,
                     ci,
@@ -806,9 +1109,9 @@ def predict_cartesian_hvp(
                 kappa_c, s_perp_c = decompose_born_huang_springs(
                     b_sym64, u64, r64, star_sub_loc, star_cutoff
                 )
-                dv_c = v64[cj] - v64[ci]
-                proj_c = (u64 * dv_c).sum(dim=-1)
-                f_cent = (u64 * (kappa_c * proj_c)[:, None]).unsqueeze(-1)
+                dv_c = v64_n3k[cj] - v64_n3k[ci]  # (m, 3, K)
+                proj_c = (u64[:, :, None] * dv_c).sum(dim=1)  # (m, K)
+                f_cent = u64[:, :, None] * (kappa_c[:, None] * proj_c)[:, None, :]
                 hv_bh.index_add_(0, cj, f_cent)
                 hv_bh.index_add_(0, ci, -f_cent)
 
@@ -817,7 +1120,7 @@ def predict_cartesian_hvp(
                     si_c = star_geom.star_i[s0_cur:s1_cur]
                     sj_c = star_geom.star_j[s0_cur:s1_cur]
                     d_sc = star_geom.star_d_ij[s0_cur:s1_cur]
-                    dv_s = (v64[sj_c] - v64[si_c]).unsqueeze(-1)
+                    dv_s = v64_n3k[sj_c] - v64_n3k[si_c]
                     dr_ij_s = dv_s + _cross_vec_multi(d_sc, omega_bh[si_c])
                     dr_ji_s = -dv_s - _cross_vec_multi(d_sc, omega_bh[sj_c])
                     sp_half = 0.5 * s_perp_c
@@ -846,8 +1149,8 @@ def predict_cartesian_hvp(
                 star_cursor += k_loc
             else:
                 blk64_t = blk64.transpose(-1, -2)
-                hv_off.index_add_(0, ci, torch.bmm(blk64, v64[cj, :, None]).squeeze(-1))
-                hv_off.index_add_(0, cj, torch.bmm(blk64_t, v64[ci, :, None]).squeeze(-1))
+                hv_off_n3k.index_add_(0, ci, torch.bmm(blk64, v64_n3k[cj]))
+                hv_off_n3k.index_add_(0, cj, torch.bmm(blk64_t, v64_n3k[ci]))
                 row_sum64.index_add_(0, ci, blk64)
                 row_sum64.index_add_(0, cj, blk64_t)
                 if head.use_charge_flux and cf_data is not None:
@@ -884,8 +1187,8 @@ def predict_cartesian_hvp(
             blk64 = (0.5 * (b_fwd + b_rev.transpose(-1, -2))).double()
             blk64_t = blk64.transpose(-1, -2)
 
-            hv_off.index_add_(0, ci, torch.bmm(blk64, v64[cj, :, None]).squeeze(-1))
-            hv_off.index_add_(0, cj, torch.bmm(blk64_t, v64[ci, :, None]).squeeze(-1))
+            hv_off_n3k.index_add_(0, ci, torch.bmm(blk64, v64_n3k[cj]))
+            hv_off_n3k.index_add_(0, cj, torch.bmm(blk64_t, v64_n3k[ci]))
             row_sum64.index_add_(0, ci, blk64)
             row_sum64.index_add_(0, cj, blk64_t)
 
@@ -915,10 +1218,10 @@ def predict_cartesian_hvp(
                 del g_star_ij, g_star_ji, xi_ang, scaled_xi
             _star_adjoint_to_disp(star_geom, f_star_ij, f_star_ji, hv_bh)
         del f_star_ij, f_star_ji
-        hv_neural = hv_bh.squeeze(-1)
+        hv_neural_n3k = hv_bh
     else:
         diag64 = -0.5 * (row_sum64 + row_sum64.transpose(-1, -2))
-        hv_neural = hv_off + torch.bmm(diag64, v64[:, :, None]).squeeze(-1)
+        hv_neural_n3k = hv_off_n3k + torch.bmm(diag64, v64_n3k)
 
     cf_i_all = torch.cat(cf_i_parts, dim=0) if cf_i_parts else None
     cf_j_all = torch.cat(cf_j_parts, dim=0) if cf_j_parts else None
@@ -1027,14 +1330,28 @@ def predict_cartesian_hvp(
             hv_p.index_add_(0, zj_l, torch.bmm(z_off64.transpose(-1, -2), v_in64[zi_l, :, None]).squeeze(-1))
         return hv_p
 
-    if born_huang:
+    if multi_probe:
+        from hip_orb.packed_training import atomic_mass_table
+        from hip_orb.v3_physics import eckart_project_hvp
+
+        masses = atomic_mass_table(str(device))[numbers] if born_huang else None
+        hv_outs = []
+        for ki in range(k_probes):
+            vk = v64_multi[ki]
+            hn_k = hv_neural_n3k[:, :, ki]
+            if born_huang:
+                hv_outs.append(hn_k + eckart_project_hvp(_eval_phys_and_pol_hvp, vk, pos, masses))
+            else:
+                hv_outs.append(hn_k + _eval_phys_and_pol_hvp(vk))
+        hv = torch.stack(hv_outs, dim=0)
+    elif born_huang:
         from hip_orb.packed_training import atomic_mass_table
         from hip_orb.v3_physics import eckart_project_hvp
 
         masses = atomic_mass_table(str(device))[numbers]
-        hv = hv_neural + eckart_project_hvp(_eval_phys_and_pol_hvp, v64, pos, masses)
+        hv = hv_neural_n3k.squeeze(-1) + eckart_project_hvp(_eval_phys_and_pol_hvp, v64, pos, masses)
     else:
-        hv = hv_neural + _eval_phys_and_pol_hvp(v64)
+        hv = hv_neural_n3k.squeeze(-1) + _eval_phys_and_pol_hvp(v64)
 
     if return_diagnostics:
         return hv, dict(
@@ -1043,6 +1360,7 @@ def predict_cartesian_hvp(
             mean_deg=float(2.0 * num_pairs / max(n, 1)),
             cutoff=head.readout_cutoff,
             asr=True,
+            fast_fused=use_fast,
             n_final_rms=float(h.pow(2).mean().sqrt().item()),
         )
     return hv

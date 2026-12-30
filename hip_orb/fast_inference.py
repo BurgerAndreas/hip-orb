@@ -124,11 +124,52 @@ def get_gpu_arch(device: torch.device | int | str | None = None) -> str:
     return "sm80"
 
 
+def supports_native_fp8(device: torch.device | int | str | None = None) -> bool:
+    """Return True if `device` supports native hardware `FP8` (`e4m3fn` / `tl.float8e4nv`) Tensor Cores.
+
+    Hardware `FP8` Tensor Cores exist on Ada Lovelace (`sm_89`: L40S, RTX 4090) and Hopper/Blackwell (`sm_90+`: H100, B200).
+    When `HIP_ORB_FORCE_ARCH=sm80` is set, returns `False` so the A100 graceful fallback can be deterministically tested.
+    """
+    if not (HAS_TRITON and torch.cuda.is_available()):
+        return False
+    if not (hasattr(torch, "float8_e4m3fn") and hasattr(tl, "float8e4nv")):
+        return False
+    if device is None:
+        idx = torch.cuda.current_device()
+    elif isinstance(device, int):
+        idx = device
+    else:
+        dev = torch.device(device)
+        if dev.type != "cuda":
+            return False
+        idx = torch.cuda.current_device() if dev.index is None else dev.index
+    major, minor = _cuda_capability(idx)
+    has_hw_fp8 = major >= 9 or (major == 8 and minor == 9)
+    if not has_hw_fp8:
+        return False
+    return get_gpu_arch(device) in ("sm89", "sm90")
+
+
 def _resolve_dtype(spec: str | torch.dtype) -> torch.dtype:
     if isinstance(spec, torch.dtype):
+        if hasattr(torch, "float8_e4m3fn") and spec == torch.float8_e4m3fn:
+            return torch.float16
         return spec
     key = str(spec).lower().strip()
-    if key in ("fp16", "float16", "half", "fp16_rescaled", "fp16_accurate", "fp16_ozaki2"):
+    if key in (
+        "fp16",
+        "float16",
+        "half",
+        "fp16_rescaled",
+        "fp16_accurate",
+        "fp16_ozaki2",
+        "fp8",
+        "float8",
+        "fp8_e4m3fn",
+        "fp8_accurate",
+        "fp8_ozaki2",
+        "fp8_ozaki3",
+    ):
         return torch.float16
     if key in ("bf16", "bfloat16", "bf16_rescaled"):
         return torch.bfloat16
@@ -141,6 +182,8 @@ def _resolve_linear_modes(
     backbone_dtype: str | torch.dtype,
     head_dtype: str | torch.dtype,
     precision_mode: str = "auto",
+    *,
+    device: torch.device | int | str | None = None,
 ) -> tuple[str, str, str]:
     """Map `(backbone_dtype, head_dtype, precision_mode)` to `(bb_lin_mode, msg_lin_mode, ro_lin_mode)`.
 
@@ -148,7 +191,9 @@ def _resolve_linear_modes(
       - `"fp32"`: Strict FP32 GEMMs (`F.linear`)
       - `"bf16_rescaled"`: 1-GEMM power-of-2 row-rescaled BF16 Tensor-Core GEMM -> FP32 epilogue
       - `"fp16_rescaled"`: 1-GEMM power-of-2 row-rescaled FP16 Tensor-Core GEMM -> FP32 epilogue
-      - `"fp16_ozaki2"`: 2-split Ozaki (`FP16x2 -> FP32` epilogue, ~22-bit mantissa on pure FP16 Tensor Cores)
+      - `"fp16_ozaki2"`: 2-split Ozaki (`FP16x2 -> FP32` epilogue, ~22-bit mantissa on FP16 Tensor Cores)
+      - `"fp8_ozaki2"`: 2-split Ozaki (`FP8_e4m3x2 -> FP32` epilogue, ~11-bit mantissa on Ada/Hopper FP8 Tensor Cores)
+      - `"fp8_ozaki3"`: 3-split Ozaki (`FP8_e4m3x3 -> FP32` epilogue, ~16-bit mantissa on Ada/Hopper FP8 Tensor Cores)
     """
 
     def _single_mode(spec: str | torch.dtype) -> str:
@@ -158,6 +203,12 @@ def _resolve_linear_modes(
                 return "fp16_ozaki2"
             if s == "fp16_accurate":
                 return "fp16_accurate"
+            if s in ("fp8_ozaki3", "fp8", "float8", "fp8_e4m3fn"):
+                return "fp8_ozaki3" if supports_native_fp8(device) else "fp16_ozaki2"
+            if s == "fp8_ozaki2":
+                return "fp8_ozaki2" if supports_native_fp8(device) else "fp16_rescaled"
+            if s == "fp8_accurate":
+                return "fp8_accurate" if supports_native_fp8(device) else "fp16_accurate"
         dt = _resolve_dtype(spec)
         if dt == torch.float32:
             return "fp32"
@@ -166,15 +217,51 @@ def _resolve_linear_modes(
         return "fp16_rescaled"
 
     pm = str(precision_mode).lower().strip()
-    if pm not in ("auto", "default", "rescaled", "fp16_accurate", "fp16_ozaki2"):
+    if pm not in (
+        "auto",
+        "default",
+        "rescaled",
+        "fp16_accurate",
+        "fp16_ozaki2",
+        "fp8_accurate",
+        "fp8_ozaki2",
+        "fp8_ozaki3",
+    ):
         raise ValueError(
-            f"Unsupported precision_mode={precision_mode!r}; expected 'auto', 'rescaled', 'fp16_accurate', or 'fp16_ozaki2'"
+            f"Unsupported precision_mode={precision_mode!r}; expected 'auto', 'rescaled', "
+            "'fp16_accurate', 'fp16_ozaki2', 'fp8_accurate', 'fp8_ozaki2', or 'fp8_ozaki3'"
         )
+
+    has_fp8 = supports_native_fp8(device)
+    if pm == "fp8_ozaki3" and not has_fp8:
+        pm = "fp16_ozaki2"
+    elif pm == "fp8_accurate" and not has_fp8:
+        pm = "fp16_accurate"
+    elif pm == "fp8_ozaki2" and not has_fp8:
+        pm = "rescaled"
 
     bb_m = _single_mode(backbone_dtype)
     hd_m = _single_mode(head_dtype)
-    if bb_m == "fp16_accurate":
-        bb_m = "fp16_rescaled"
+    if bb_m in ("fp16_accurate", "fp8_accurate"):
+        bb_m = "fp8_ozaki3" if (bb_m == "fp8_accurate" and has_fp8) else "fp16_rescaled"
+
+    if pm == "fp8_ozaki3":
+        bb_lin = "fp32" if bb_m == "fp32" else "fp8_ozaki3"
+        msg_lin = "fp32" if hd_m == "fp32" else "fp8_ozaki3"
+        ro_lin = "fp32" if hd_m == "fp32" else "fp8_ozaki3"
+        return bb_lin, msg_lin, ro_lin
+
+    if pm == "fp8_ozaki2":
+        bb_lin = "fp32" if bb_m == "fp32" else "fp8_ozaki2"
+        msg_lin = "fp32" if hd_m == "fp32" else "fp8_ozaki2"
+        ro_lin = "fp32" if hd_m == "fp32" else "fp8_ozaki2"
+        return bb_lin, msg_lin, ro_lin
+
+    if pm == "fp8_accurate" or hd_m == "fp8_accurate":
+        bb_lin = "fp32" if bb_m == "fp32" else "fp8_ozaki3"
+        msg_lin = "fp32" if hd_m == "fp32" else "fp8_ozaki2"
+        ro_lin = "fp32" if hd_m == "fp32" else "fp8_ozaki3"
+        return bb_lin, msg_lin, ro_lin
 
     if pm == "fp16_ozaki2":
         bb_lin = "fp32" if bb_m == "fp32" else "fp16_ozaki2"
@@ -1155,6 +1242,7 @@ def _select_gemm_tile_config(
     k: int,
     *,
     is_ozaki2: bool,
+    is_fp8: bool = False,
 ) -> tuple[int, int, int, int, int, int]:
     """Return `(BLOCK_M, BLOCK_N, BLOCK_K, num_stages, num_warps, GROUP_M)` tuned per GPU architecture.
 
@@ -1162,20 +1250,24 @@ def _select_gemm_tile_config(
       - `sm89` (L40S / Ada, 99 KB/CTA hardware limit, 96 MB L2): strictly <= 48 KB/CTA (2+ CTAs/SM, 0 spills)
       - `sm80` (A100 / Ampere, 163 KB/CTA limit, 40 MB L2): <= 96 KB/CTA (3-4 async stages)
       - `sm90` (H100 / Hopper, 227 KB/CTA limit, 50 MB L2): BM >= 64 & 4/8 warps for native Hopper `wgmma`
+      - `is_fp8`: `BLOCK_K >= 32` (multiple of 32) required by Ada/Hopper `mma.m16n8k32` / `wgmma.m64n*k32` FP8 Tensor Cores.
     """
     if arch == "sm90":
         bm = 64 if m <= 512 else 128
         bn = 32 if n <= 32 else (64 if (n <= 64 or m <= 64) else 128)
-        bk = 16 if k < 32 else (64 if (k >= 128 and m > 64) else 32)
+        if is_fp8:
+            bk = 64 if (k >= 128 and m > 64) else 32
+        else:
+            bk = 16 if k < 32 else (64 if (k >= 128 and m > 64) else 32)
         warps = 8 if bm >= 128 else 4
         stages = 3
         return bm, bn, bk, stages, warps, 8
 
-    bk = 16 if k < 32 else 32
+    bk = 32 if is_fp8 else (16 if k < 32 else 32)
     bn = 32 if n <= 32 else (64 if (n <= 64 or m <= 128) else 128)
 
     if arch == "sm89":
-        if is_ozaki2:
+        if is_ozaki2 or is_fp8:
             bm = 16 if m <= 24 else (32 if m <= 128 else 64)
             warps = 8 if (bm >= 64 and bn >= 128) else 4
         else:
@@ -1185,8 +1277,8 @@ def _select_gemm_tile_config(
 
     # Default `sm80` (A100 / Ampere)
     bm = 16 if m <= 24 else (32 if m <= 128 else (64 if m <= 512 else 128))
-    warps = 8 if (bm >= 64 and bn >= 128 and (is_ozaki2 or bm >= 128)) else 4
-    stages = 3 if is_ozaki2 else (4 if bm >= 64 else 3)
+    warps = 8 if (bm >= 64 and bn >= 128 and (is_ozaki2 or is_fp8 or bm >= 128)) else 4
+    stages = 3 if (is_ozaki2 or is_fp8) else (4 if bm >= 64 else 3)
     return bm, bn, bk, stages, warps, 8
 
 
@@ -1609,6 +1701,286 @@ def _bb_ozaki2_bwd(ctx, grad_out):
 bb_ozaki2_linear_grad_op.register_autograd(_bb_ozaki2_bwd, setup_context=_bb_ozaki2_setup_ctx)
 
 
+@triton.jit
+def _fused_fp8_ozaki_linear_kernel(
+    X_ptr,
+    W0_ptr,
+    W1_ptr,
+    W2_ptr,
+    SW_ptr,
+    RRMS_ptr,
+    BIAS_ptr,
+    RES_ptr,
+    Y_ptr,
+    M_ROWS,
+    N_COLS,
+    K_COLS,
+    N_SPLITS: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    HAS_RRMS: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+    ACT_KIND: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    """Native Ada/Hopper `FP8` (`e4m3fn`) 2-split or 3-split Ozaki Tensor-Core GEMM + FP32 epilogue.
+
+    Uses per-`(BLOCK_M, BLOCK_K)`-tile exact power-of-2 exponent alignment (`xs in [-128, 128]`, 0 mantissa loss),
+    coalesced row-major `(N, K)` weight loads + `tl.trans`, and a single `(BLOCK_M, BLOCK_N)` FP32 accumulator
+    (~140 regs/thread on H100 `wgmma`, zero spills, ~3e-5..8e-5 relative GEMM error).
+    """
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M_ROWS, BLOCK_M)
+    num_pid_n = tl.cdiv(N_COLS, BLOCK_N)
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+    offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+    m_mask = offs_m < M_ROWS
+    n_mask = offs_n < N_COLS
+
+    if HAS_RRMS:
+        rrms = tl.load(RRMS_ptr + offs_m, mask=m_mask, other=0.0).to(tl.float32)
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    x_row_base = X_ptr + offs_m[:, None] * K_COLS
+    w_row_base = offs_n[:, None] * K_COLS
+    for k0 in range(0, K_COLS, BLOCK_K):
+        offs_k = (k0 + tl.arange(0, BLOCK_K)).to(tl.int64)
+        w_offs = w_row_base + offs_k[None, :]
+        if EVEN_K:
+            x = tl.load(x_row_base + offs_k[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
+            w0 = tl.trans(tl.load(W0_ptr + w_offs, mask=n_mask[:, None], other=0.0))
+            w1 = tl.trans(tl.load(W1_ptr + w_offs, mask=n_mask[:, None], other=0.0))
+        else:
+            k_mask = offs_k < K_COLS
+            x = tl.load(x_row_base + offs_k[None, :], mask=m_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
+            wm = n_mask[:, None] & k_mask[None, :]
+            w0 = tl.trans(tl.load(W0_ptr + w_offs, mask=wm, other=0.0))
+            w1 = tl.trans(tl.load(W1_ptr + w_offs, mask=wm, other=0.0))
+
+        if HAS_RRMS:
+            x = x * rrms[:, None]
+        rmax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-20)
+        p2 = (rmax.to(tl.int32, bitcast=True) & 0x7F800000).to(tl.float32, bitcast=True)
+        inv_sx = 64.0 / p2
+        sx = p2 * (1.0 / 64.0)
+
+        xs = x * inv_sx[:, None]
+        x0 = xs.to(tl.float8e4nv)
+        r1 = (xs - x0.to(tl.float32)) * 32.0
+        x1 = r1.to(tl.float8e4nv)
+
+        t0 = tl.dot(x0, w0)
+        t1 = tl.dot(x0, w1) + tl.dot(x1, w0)
+        if N_SPLITS == 3:
+            if EVEN_K:
+                w2 = tl.trans(tl.load(W2_ptr + w_offs, mask=n_mask[:, None], other=0.0))
+            else:
+                k_mask = offs_k < K_COLS
+                w2 = tl.trans(tl.load(W2_ptr + w_offs, mask=n_mask[:, None] & k_mask[None, :], other=0.0))
+            r2 = (r1 - x1.to(tl.float32)) * 32.0
+            x2 = r2.to(tl.float8e4nv)
+            t2 = tl.dot(x0, w2) + tl.dot(x1, w1) + tl.dot(x2, w0)
+            acc += (t0 + t1 * (1.0 / 32.0) + t2 * (1.0 / 1024.0)) * sx[:, None]
+        else:
+            acc += (t0 + t1 * (1.0 / 32.0)) * sx[:, None]
+
+    sw = tl.load(SW_ptr + offs_n, mask=n_mask, other=1.0).to(tl.float32) * (1.0 / 128.0)
+    acc = acc * sw[None, :]
+    if HAS_BIAS:
+        b = tl.load(BIAS_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)
+        acc = acc + b[None, :]
+    if ACT_KIND == 1:
+        acc = acc * tl.sigmoid(acc)
+    elif ACT_KIND == 2:
+        acc = tl.where(acc > 20.0, acc, tl.log(1.0 + tl.exp(acc))) - 0.6931471805599453
+    y_offs = offs_m[:, None] * N_COLS + offs_n[None, :]
+    y_mask = m_mask[:, None] & n_mask[None, :]
+    if HAS_RESIDUAL:
+        acc = acc + tl.load(RES_ptr + y_offs, mask=y_mask, other=0.0).to(tl.float32)
+    tl.store(Y_ptr + y_offs, acc, mask=y_mask)
+
+
+@torch.library.custom_op("hip_orb::fused_fp8_ozaki_linear", mutates_args=())
+def fused_fp8_ozaki_linear_op(
+    x_2d: torch.Tensor,
+    w0: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    s_w: torch.Tensor,
+    rrms: torch.Tensor,
+    bias: torch.Tensor,
+    residual: torch.Tensor,
+    n_splits: int,
+    has_bias: bool,
+    has_rrms: bool,
+    has_residual: bool,
+    act_kind: int,
+) -> torch.Tensor:
+    m, k = int(x_2d.shape[0]), int(x_2d.shape[1])
+    n = int(w0.shape[0])
+    if m == 0:
+        if has_residual:
+            return residual.float().clone()
+        return x_2d.new_empty((0, n), dtype=torch.float32)
+
+    if HAS_TRITON and x_2d.is_cuda and supports_native_fp8(x_2d.device) and k >= 16 and n >= 16:
+        xc = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
+        rc = residual.contiguous() if (has_residual and not residual.is_contiguous()) else residual
+        y = torch.empty((m, n), device=xc.device, dtype=torch.float32)
+        arch = get_gpu_arch(xc.device)
+        bm, bn, bk, stages, warps, group_m = _select_gemm_tile_config(
+            arch, m, n, k, is_ozaki2=True, is_fp8=True
+        )
+        grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn),)
+        _fused_fp8_ozaki_linear_kernel[grid](
+            xc,
+            w0,
+            w1,
+            w2 if n_splits == 3 else w0,
+            s_w,
+            rrms if has_rrms else s_w,
+            bias if has_bias else s_w,
+            rc if has_residual else xc,
+            y,
+            m,
+            n,
+            k,
+            N_SPLITS=int(n_splits),
+            HAS_BIAS=has_bias,
+            HAS_RRMS=has_rrms,
+            HAS_RESIDUAL=has_residual,
+            ACT_KIND=int(act_kind),
+            EVEN_K=(k % bk == 0),
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=bk,
+            GROUP_M=group_m,
+            num_warps=warps,
+            num_stages=stages,
+        )
+        return y
+
+    # Exact mathematical FP8-split simulation fallback (CPU / non-FP8 devices)
+    fp8_dt = getattr(torch, "float8_e4m3fn", torch.float16)
+    xf = x_2d.float()
+    if has_rrms:
+        xf = xf * rrms.float().unsqueeze(-1)
+    rmax = xf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-20)
+    p2 = torch.exp2(torch.floor(torch.log2(rmax)))
+    xs = xf * (64.0 / p2)
+    sx = p2 * (1.0 / 64.0)
+    x0 = xs.to(fp8_dt).float()
+    r1 = (xs - x0) * 32.0
+    x1 = r1.to(fp8_dt).float()
+    w0f = w0.float().t()
+    w1f = w1.float().t()
+    acc = torch.mm(x0, w0f) + (1.0 / 32.0) * (torch.mm(x0, w1f) + torch.mm(x1, w0f))
+    if int(n_splits) == 3:
+        x2 = ((r1 - x1) * 32.0).to(fp8_dt).float()
+        w2f = w2.float().t()
+        acc = acc + (1.0 / 1024.0) * (torch.mm(x0, w2f) + torch.mm(x1, w1f) + torch.mm(x2, w0f))
+    y = acc * (sx * (s_w.float().unsqueeze(0) * (1.0 / 128.0)))
+    return _eager_post_epilogue(y, bias, residual, has_bias, has_residual, int(act_kind))
+
+
+@fused_fp8_ozaki_linear_op.register_fake
+def _(
+    x_2d,
+    w0,
+    w1,
+    w2,
+    s_w,
+    rrms,
+    bias,
+    residual,
+    n_splits,
+    has_bias,
+    has_rrms,
+    has_residual,
+    act_kind,
+):
+    return x_2d.new_empty((x_2d.shape[0], w0.shape[0]), dtype=torch.float32)
+
+
+@torch.library.custom_op("hip_orb::bb_fp8_ozaki_linear_grad", mutates_args=())
+def bb_fp8_ozaki_linear_grad_op(
+    x_2d: torch.Tensor,
+    w0: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    s_w: torch.Tensor,
+    bias: torch.Tensor,
+    w_bwd_0: torch.Tensor,
+    w_bwd_1: torch.Tensor,
+    w_bwd_2: torch.Tensor,
+    s_w_bwd: torch.Tensor,
+    empty_f32: torch.Tensor,
+    n_splits: int,
+    has_bias: bool,
+) -> torch.Tensor:
+    return fused_fp8_ozaki_linear_op(
+        x_2d,
+        w0,
+        w1,
+        w2,
+        s_w,
+        empty_f32,
+        bias,
+        empty_f32,
+        int(n_splits),
+        has_bias,
+        False,
+        False,
+        0,
+    )
+
+
+@bb_fp8_ozaki_linear_grad_op.register_fake
+def _(x_2d, w0, w1, w2, s_w, bias, w_bwd_0, w_bwd_1, w_bwd_2, s_w_bwd, empty_f32, n_splits, has_bias):
+    return x_2d.new_empty((x_2d.shape[0], w0.shape[0]), dtype=torch.float32)
+
+
+def _bb_fp8_ozaki_setup_ctx(ctx, inputs, output):
+    _, _, _, _, _, _, w_bwd_0, w_bwd_1, w_bwd_2, s_w_bwd, empty_f32, n_splits, _ = inputs
+    ctx.save_for_backward(w_bwd_0, w_bwd_1, w_bwd_2, s_w_bwd, empty_f32)
+    ctx.n_splits = int(n_splits)
+
+
+def _bb_fp8_ozaki_bwd(ctx, grad_out):
+    w_bwd_0, w_bwd_1, w_bwd_2, s_w_bwd, empty_f32 = ctx.saved_tensors
+    g_c = grad_out.contiguous()
+    dx = fused_fp8_ozaki_linear_op(
+        g_c,
+        w_bwd_0,
+        w_bwd_1,
+        w_bwd_2,
+        s_w_bwd,
+        empty_f32,
+        empty_f32,
+        empty_f32,
+        ctx.n_splits,
+        False,
+        False,
+        False,
+        0,
+    )
+    return dx, None, None, None, None, None, None, None, None, None, None, None, None
+
+
+bb_fp8_ozaki_linear_grad_op.register_autograd(_bb_fp8_ozaki_bwd, setup_context=_bb_fp8_ozaki_setup_ctx)
+
+
 def _pack_tc_linear(
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -1641,9 +2013,53 @@ def _pack_tc_linear(
             "k_in": k_in,
         }
 
+    if mode in ("fp8_ozaki3", "fp8_ozaki2"):
+        if not (supports_native_fp8(dev) and k_in >= 16 and n_out >= 16):
+            fallback_mode = "fp16_ozaki2" if mode == "fp8_ozaki3" else "fp16_rescaled"
+            return _pack_tc_linear(
+                weight,
+                bias,
+                fallback_mode,
+                device=dev,
+                rms_weight=rms_weight,
+                rms_eps=rms_eps,
+                with_bwd=with_bwd,
+            )
+
     bwd_pack = _pack_tc_linear(wf.t().contiguous(), None, mode, device=dev, with_bwd=False) if with_bwd else None
     raw_max = wf.abs().amax(dim=-1)
     safe_max = raw_max.clamp_min(1e-30)
+
+    if mode in ("fp8_ozaki3", "fp8_ozaki2"):
+        n_splits = 3 if mode == "fp8_ozaki3" else 2
+        s_w = torch.where(
+            raw_max > 0.0,
+            torch.exp2(torch.ceil(torch.log2(safe_max))),
+            torch.ones_like(safe_max),
+        ).contiguous()
+        ws = (wf / s_w.unsqueeze(-1)) * 128.0
+        w0 = ws.to(torch.float8_e4m3fn).contiguous()
+        rw1 = (ws - w0.float()) * 32.0
+        w1 = rw1.to(torch.float8_e4m3fn).contiguous()
+        if n_splits == 3:
+            rw2 = (rw1 - w1.float()) * 32.0
+            w2 = rw2.to(torch.float8_e4m3fn).contiguous()
+        else:
+            w2 = w0
+        return {
+            "mode": mode,
+            "n_splits": n_splits,
+            "w0": w0,
+            "w1": w1,
+            "w2": w2,
+            "s_w": s_w,
+            "b": bf,
+            "bwd": bwd_pack,
+            "empty": empty_f32,
+            "rms_eps": r_eps,
+            "n_out": n_out,
+            "k_in": k_in,
+        }
 
     if mode in ("fp16_rescaled", "bf16_rescaled"):
         lp_dt = torch.float16 if mode == "fp16_rescaled" else torch.bfloat16
@@ -1742,6 +2158,22 @@ def _eval_tc_linear(
             y = bb_rescaled_linear_grad_op(
                 xf, pack["w_t"], pack["s_w"], b_arg, bwd["w_t"], bwd["s_w"], empty, has_b
             )
+        elif mode in ("fp8_ozaki3", "fp8_ozaki2"):
+            y = bb_fp8_ozaki_linear_grad_op(
+                xf,
+                pack["w0"],
+                pack["w1"],
+                pack["w2"],
+                pack["s_w"],
+                b_arg,
+                bwd["w0"],
+                bwd["w1"],
+                bwd["w2"],
+                bwd["s_w"],
+                empty,
+                pack["n_splits"],
+                has_b,
+            )
         else:
             y = bb_ozaki2_linear_grad_op(
                 xf,
@@ -1762,10 +2194,29 @@ def _eval_tc_linear(
         if residual is not None:
             y = y + residual.reshape(-1, n_out).float()
         return y.reshape(*orig_shape[:-1], n_out)
+
     has_rrms = rms_eps is not None
     rrms_arg = row_rrms_op(x2, rms_eps) if has_rrms else empty
     has_res = residual is not None
     res_arg = residual.reshape(-1, n_out) if has_res else empty
+
+    if mode in ("fp8_ozaki3", "fp8_ozaki2"):
+        y = fused_fp8_ozaki_linear_op(
+            x2,
+            pack["w0"],
+            pack["w1"],
+            pack["w2"],
+            pack["s_w"],
+            rrms_arg,
+            b_arg,
+            res_arg,
+            pack["n_splits"],
+            has_b,
+            has_rrms,
+            has_res,
+            act_code,
+        )
+        return y.reshape(*orig_shape[:-1], n_out)
 
     if mode in ("fp16_rescaled", "bf16_rescaled"):
         y = fused_rescaled_linear_op(
@@ -2366,6 +2817,7 @@ class FusedOrbBackbone(nn.Module):
         *,
         edge_valid: torch.Tensor | None = None,
         n_active_bb: torch.Tensor | None = None,
+        atom_valid: torch.Tensor | None = None,
         allow_chunk: bool = True,
     ) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run complete OrbMol-v2 feature extraction returning (orb_node_layers, edges, charges, per_atom_energy).
@@ -2514,7 +2966,7 @@ class FusedOrbBackbone(nn.Module):
 
         nodes_f32 = nodes.float()
 
-        # 3. FP32 Charge & Per-Atom Energy Readouts (zero repeat_interleave syncs!)
+        # 3. FP32 Charge & Per-Atom Energy Readouts (zero repeat_interleave syncs & 0-ULP Z=0 dummy masking!)
         sizes_f = sizes_gpu.float().clamp_min(1.0)
         if self.has_charges:
             q_x = nodes_f32
@@ -2522,9 +2974,12 @@ class FusedOrbBackbone(nn.Module):
                 q_x = F.linear(q_x, qw, qb)
                 if qi + 1 < len(self.q_linears):
                     q_x = _apply_act(q_x, self.q_act)
+            if atom_valid is not None:
+                q_mask = atom_valid.unsqueeze(-1)
+                q_x = torch.where(q_mask, q_x, torch.zeros_like(q_x))
             if self.q_enforce_total:
                 if b_mols == 1:
-                    mean_q_atom = q_x.mean(dim=0, keepdim=True)
+                    mean_q_atom = q_x.sum(dim=0, keepdim=True) / sizes_f[:, None]
                     shift_q_atom = (total_charge.float() / sizes_f)[:, None]
                     q_x = q_x - mean_q_atom + shift_q_atom
                 else:
@@ -2534,6 +2989,8 @@ class FusedOrbBackbone(nn.Module):
                     mean_q = sys_q / sizes_f[:, None]
                     shift_q = (total_charge.float() / sizes_f)[:, None]
                     q_x = q_x - mean_q.index_select(0, node_owner) + shift_q.index_select(0, node_owner)
+                if atom_valid is not None:
+                    q_x = torch.where(atom_valid.unsqueeze(-1), q_x, torch.zeros_like(q_x))
             q_lat = q_x * self.q_scale
             e_in = torch.cat((nodes_f32, q_lat), dim=-1)
             charges = q_lat.reshape(-1)
@@ -2547,6 +3004,8 @@ class FusedOrbBackbone(nn.Module):
             if ei + 1 < len(self.e_linears):
                 e_x = _apply_act(e_x, self.e_act)
         per_atom_e = e_x.squeeze(-1) * self.e_std + self.e_mean
+        if atom_valid is not None:
+            per_atom_e = torch.where(atom_valid, per_atom_e, torch.zeros_like(per_atom_e))
 
         return captured, edges_out, charges, per_atom_e
 
@@ -2942,6 +3401,260 @@ def _(h, wh_all, wl_all, sw_all, residual, is_ozaki2, has_residual):
     return h.new_empty((h.shape[0], 12, wh_all.shape[2]), dtype=torch.float32)
 
 
+@triton.jit
+def _fused_equiv_4way_fp8_gemm_kernel(
+    DECOMP_ptr,
+    W0_ALL_ptr,
+    W1_ALL_ptr,
+    W2_ALL_ptr,
+    SW_ALL_ptr,
+    Y_ALL_ptr,
+    N_ATOMS,
+    N_OUT,
+    K_IN,
+    T0,
+    T01,
+    T012,
+    TOTAL_M_TILES,
+    N_SPLITS: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    """4-way grouped native `FP8` (`e4m3fn`) Ozaki-2/3 Tensor-Core GEMM for `(W2, Wp, W1_diff, W0_diff)`."""
+    pid = tl.program_id(0)
+    num_pid_n = tl.cdiv(N_OUT, BLOCK_N)
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = tl.minimum(TOTAL_M_TILES - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    n_tot = N_ATOMS.to(tl.int64)
+    if pid_m < T0:
+        part = 0
+        local_tile = pid_m
+        row_start = tl.zeros((), dtype=tl.int64)
+        m_lim = 9 * n_tot
+    elif pid_m < T01:
+        part = 1
+        local_tile = pid_m - T0
+        row_start = 9 * n_tot
+        m_lim = 3 * n_tot
+    elif pid_m < T012:
+        part = 2
+        local_tile = pid_m - T01
+        row_start = 12 * n_tot
+        m_lim = 3 * n_tot
+    else:
+        part = 3
+        local_tile = pid_m - T012
+        row_start = 15 * n_tot
+        m_lim = n_tot
+
+    offs_m = (local_tile * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+    offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+    m_mask = offs_m < m_lim
+    n_mask = offs_n < N_OUT
+
+    global_rows = row_start + offs_m
+    part64 = part.to(tl.int64)
+    w_part_stride = part64 * (N_OUT * K_IN)
+    w0_base = W0_ALL_ptr + w_part_stride
+    w1_base = W1_ALL_ptr + w_part_stride
+    w2_base = W2_ALL_ptr + w_part_stride
+    x_row_base = DECOMP_ptr + global_rows[:, None] * K_IN
+    w_row_base = offs_n[:, None] * K_IN
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    for k0 in range(0, K_IN, BLOCK_K):
+        offs_k = (k0 + tl.arange(0, BLOCK_K)).to(tl.int64)
+        w_offs = w_row_base + offs_k[None, :]
+        if EVEN_K:
+            x = tl.load(x_row_base + offs_k[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
+            w0 = tl.trans(tl.load(w0_base + w_offs, mask=n_mask[:, None], other=0.0))
+            w1 = tl.trans(tl.load(w1_base + w_offs, mask=n_mask[:, None], other=0.0))
+        else:
+            k_mask = offs_k < K_IN
+            x = tl.load(x_row_base + offs_k[None, :], mask=m_mask[:, None] & k_mask[None, :], other=0.0).to(tl.float32)
+            wm = n_mask[:, None] & k_mask[None, :]
+            w0 = tl.trans(tl.load(w0_base + w_offs, mask=wm, other=0.0))
+            w1 = tl.trans(tl.load(w1_base + w_offs, mask=wm, other=0.0))
+
+        rmax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-20)
+        p2 = (rmax.to(tl.int32, bitcast=True) & 0x7F800000).to(tl.float32, bitcast=True)
+        inv_sx = 64.0 / p2
+        sx = p2 * (1.0 / 64.0)
+
+        xs = x * inv_sx[:, None]
+        x0 = xs.to(tl.float8e4nv)
+        r1 = (xs - x0.to(tl.float32)) * 32.0
+        x1 = r1.to(tl.float8e4nv)
+        t0 = tl.dot(x0, w0)
+        t1 = tl.dot(x0, w1) + tl.dot(x1, w0)
+        if N_SPLITS == 3:
+            if EVEN_K:
+                w2 = tl.trans(tl.load(w2_base + w_offs, mask=n_mask[:, None], other=0.0))
+            else:
+                k_mask = offs_k < K_IN
+                w2 = tl.trans(tl.load(w2_base + w_offs, mask=n_mask[:, None] & k_mask[None, :], other=0.0))
+            r2 = (r1 - x1.to(tl.float32)) * 32.0
+            x2 = r2.to(tl.float8e4nv)
+            t2 = tl.dot(x0, w2) + tl.dot(x1, w1) + tl.dot(x2, w0)
+            acc += (t0 + t1 * (1.0 / 32.0) + t2 * (1.0 / 1024.0)) * sx[:, None]
+        else:
+            acc += (t0 + t1 * (1.0 / 32.0)) * sx[:, None]
+
+    sw = tl.load(SW_ALL_ptr + part64 * N_OUT + offs_n, mask=n_mask, other=1.0).to(tl.float32) * (1.0 / 128.0)
+    acc = acc * sw[None, :]
+
+    y_offs = global_rows[:, None] * N_OUT + offs_n[None, :]
+    tl.store(Y_ALL_ptr + y_offs, acc, mask=m_mask[:, None] & n_mask[None, :])
+
+
+@torch.library.custom_op("hip_orb::fused_equiv_fp8_linear", mutates_args=())
+def fused_equiv_fp8_linear_op(
+    h: torch.Tensor,
+    w0_all: torch.Tensor,
+    w1_all: torch.Tensor,
+    w2_all: torch.Tensor,
+    sw_all: torch.Tensor,
+    residual: torch.Tensor,
+    n_splits: int,
+    has_residual: bool,
+) -> torch.Tensor:
+    n = int(h.shape[0])
+    c_in = int(h.shape[2])
+    n_out = int(w0_all.shape[1])
+    if n == 0:
+        if has_residual:
+            return residual.float().clone()
+        return h.new_empty((0, 12, n_out), dtype=torch.float32)
+
+    if HAS_TRITON and h.is_cuda and supports_native_fp8(h.device) and c_in >= 16 and n_out >= 16:
+        hc = h if h.is_contiguous() else h.contiguous()
+        rc = residual.contiguous() if (has_residual and not residual.is_contiguous()) else residual
+        decomp = torch.empty((16 * n, c_in), device=hc.device, dtype=torch.float32)
+        bc_in = 256 if c_in >= 256 else (128 if c_in >= 128 else 64)
+        _equiv_decompose_kernel[(n, triton.cdiv(c_in, bc_in))](
+            hc, decomp, n, C_IN=c_in, BLOCK_C=bc_in, num_warps=4 if bc_in <= 128 else 8
+        )
+
+        arch = get_gpu_arch(hc.device)
+        bm, bn, bk, stages, warps, group_m = _select_gemm_tile_config(
+            arch, 2 * n, n_out, c_in, is_ozaki2=True, is_fp8=True
+        )
+        t0 = triton.cdiv(9 * n, bm)
+        t1 = triton.cdiv(3 * n, bm)
+        t2 = triton.cdiv(3 * n, bm)
+        t3 = triton.cdiv(n, bm)
+        t01 = t0 + t1
+        t012 = t01 + t2
+        t_tot = t012 + t3
+        y_all = torch.empty((16 * n, n_out), device=hc.device, dtype=torch.float32)
+        _fused_equiv_4way_fp8_gemm_kernel[(t_tot * triton.cdiv(n_out, bn),)](
+            decomp,
+            w0_all,
+            w1_all,
+            w2_all if n_splits == 3 else w0_all,
+            sw_all,
+            y_all,
+            n,
+            n_out,
+            c_in,
+            t0,
+            t01,
+            t012,
+            t_tot,
+            N_SPLITS=int(n_splits),
+            EVEN_K=(c_in % bk == 0),
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=bk,
+            GROUP_M=group_m,
+            num_warps=warps,
+            num_stages=stages,
+        )
+
+        out = torch.empty((n, 12, n_out), device=hc.device, dtype=torch.float32)
+        bc_out = 256 if n_out >= 256 else (128 if n_out >= 128 else 64)
+        _equiv_recombine_kernel[(n, triton.cdiv(n_out, bc_out))](
+            y_all,
+            rc if has_residual else hc,
+            out,
+            n,
+            N_OUT=n_out,
+            HAS_RESIDUAL=has_residual,
+            BLOCK_C=bc_out,
+            num_warps=4 if bc_out <= 128 else 8,
+        )
+        return out
+
+    hf = h.float()
+    x = hf[:, :9, :].reshape(9 * n, c_in)
+    p = hf[:, 9:12, :].reshape(3 * n, c_in)
+    a3 = torch.stack(
+        (
+            0.5 * (hf[:, 1, :] - hf[:, 3, :]),
+            0.5 * (hf[:, 2, :] - hf[:, 6, :]),
+            0.5 * (hf[:, 5, :] - hf[:, 7, :]),
+        ),
+        dim=1,
+    ).reshape(3 * n, c_in)
+    tr = ((hf[:, 0, :] + hf[:, 4, :] + hf[:, 8, :]) * (1.0 / 3.0)).reshape(n, c_in)
+    outs = []
+    empty_f32 = h.new_empty((0,), dtype=torch.float32)
+    for idx, inp in enumerate((x, p, a3, tr)):
+        outs.append(
+            fused_fp8_ozaki_linear_op(
+                inp,
+                w0_all[idx],
+                w1_all[idx],
+                w2_all[idx],
+                sw_all[idx],
+                empty_f32,
+                empty_f32,
+                empty_f32,
+                int(n_splits),
+                False,
+                False,
+                False,
+                0,
+            )
+        )
+    base = outs[0].reshape(n, 9, n_out)
+    p_out = outs[1].reshape(n, 3, n_out)
+    da = outs[2].reshape(n, 3, n_out)
+    ds = outs[3].reshape(n, 1, n_out)
+    out = torch.cat(
+        (
+            base[:, 0:1, :] + ds,
+            base[:, 1:2, :] + da[:, 0:1, :],
+            base[:, 2:3, :] + da[:, 1:2, :],
+            base[:, 3:4, :] - da[:, 0:1, :],
+            base[:, 4:5, :] + ds,
+            base[:, 5:6, :] + da[:, 2:3, :],
+            base[:, 6:7, :] - da[:, 1:2, :],
+            base[:, 7:8, :] - da[:, 2:3, :],
+            base[:, 8:9, :] + ds,
+            p_out,
+        ),
+        dim=1,
+    )
+    if has_residual:
+        out = out + residual.float()
+    return out
+
+
+@fused_equiv_fp8_linear_op.register_fake
+def _(h, w0_all, w1_all, w2_all, sw_all, residual, n_splits, has_residual):
+    return h.new_empty((h.shape[0], 12, w0_all.shape[1]), dtype=torch.float32)
+
+
 def _pack_equiv_linears(
     lins: list[nn.Module],
     lin_mode: str,
@@ -2958,13 +3671,24 @@ def _pack_equiv_linears(
     p_w1 = _pack_tc_linear(w1, None, lin_mode, device=device)
     p_w0 = _pack_tc_linear(w0, None, lin_mode, device=device)
     empty_f32 = torch.empty((0,), device=device, dtype=torch.float32)
+    actual_mode = p_w2["mode"]
 
-    if lin_mode == "fp32":
+    if actual_mode == "fp32":
         return {"mode": "fp32", "w2": p_w2, "wp": p_wp, "w1": p_w1, "w0": p_w0, "empty": empty_f32}
 
     sub_packs = (p_w2, p_wp, p_w1, p_w0)
     sw_all = torch.stack([sp["s_w"] for sp in sub_packs], dim=0).contiguous()
-    if lin_mode == "fp16_ozaki2":
+    if actual_mode in ("fp8_ozaki3", "fp8_ozaki2"):
+        return {
+            "mode": actual_mode,
+            "n_splits": int(p_w2["n_splits"]),
+            "w0_all": torch.stack([sp["w0"] for sp in sub_packs], dim=0).contiguous(),
+            "w1_all": torch.stack([sp["w1"] for sp in sub_packs], dim=0).contiguous(),
+            "w2_all": torch.stack([sp["w2"] for sp in sub_packs], dim=0).contiguous(),
+            "sw_all": sw_all,
+            "empty": empty_f32,
+        }
+    if actual_mode == "fp16_ozaki2":
         wh_all = torch.stack([sp["w_hi_t"] for sp in sub_packs], dim=0).contiguous()
         wl_all = torch.stack([sp["w_lo_t"] for sp in sub_packs], dim=0).contiguous()
         return {
@@ -2977,7 +3701,7 @@ def _pack_equiv_linears(
 
     w_all = torch.stack([sp["w_t"] for sp in sub_packs], dim=0).contiguous()
     return {
-        "mode": lin_mode,
+        "mode": actual_mode,
         "wh_all": w_all,
         "wl_all": empty_f32,
         "sw_all": sw_all,
@@ -2993,6 +3717,19 @@ def _eval_packed_equiv_linear(
 ) -> torch.Tensor:
     """Evaluate k merged CartesianEquivariantLinear projections on (N, 12, C_in) -> (N, 12, k * C_out) in FP32."""
     mode = equiv_pack["mode"]
+    if mode in ("fp8_ozaki3", "fp8_ozaki2"):
+        has_res = residual is not None
+        res_arg = residual if has_res else equiv_pack["empty"]
+        return fused_equiv_fp8_linear_op(
+            h,
+            equiv_pack["w0_all"],
+            equiv_pack["w1_all"],
+            equiv_pack["w2_all"],
+            equiv_pack["sw_all"],
+            res_arg,
+            equiv_pack["n_splits"],
+            has_res,
+        )
     if mode != "fp32":
         has_res = residual is not None
         res_arg = residual if has_res else equiv_pack["empty"]
@@ -3113,6 +3850,7 @@ class FusedCartesianHeadInference(nn.Module):
         readout_pair_chunk: int = 65_536,
         msg_edge_chunk: int = 262_144,
         cf_mol_budget: int = 4_000_000,
+        dynamic_atom_budget: int = 1400,
     ):
         super().__init__()
         if int(getattr(head, "readout_version", 1)) != 2:
@@ -3120,9 +3858,10 @@ class FusedCartesianHeadInference(nn.Module):
         if bool(getattr(head, "born_huang_basis", False)) or bool(getattr(head, "charge_response_v2", False)):
             raise ValueError("FusedCartesianHeadInference targets standard V2; use eager head for V3 Born-Huang")
 
+        device = next(head.parameters()).device
         self.head = head
         self.dtype = _resolve_dtype(head_dtype)
-        _, auto_msg, auto_ro = _resolve_linear_modes("fp32", head_dtype, "auto")
+        _, auto_msg, auto_ro = _resolve_linear_modes("fp32", head_dtype, "auto", device=device)
         self.msg_lin_mode = msg_lin_mode if msg_lin_mode is not None else auto_msg
         self.ro_lin_mode = ro_lin_mode if ro_lin_mode is not None else auto_ro
         self.max_num_neighbors = int(max_num_neighbors)
@@ -3137,8 +3876,7 @@ class FusedCartesianHeadInference(nn.Module):
         self.readout_pair_chunk = int(readout_pair_chunk)
         self.msg_edge_chunk = int(msg_edge_chunk)
         self.cf_mol_budget = int(cf_mol_budget)
-
-        device = next(head.parameters()).device
+        self.dynamic_atom_budget = int(dynamic_atom_budget)
         c = self.channels
 
         # Pre-pack message passing blocks:
@@ -3515,6 +4253,9 @@ class FusedCartesianHeadInference(nn.Module):
         cf_dst: torch.Tensor,
         cf_vec: torch.Tensor,
         constant: float,
+        *,
+        atom_valid: torch.Tensor | None = None,
+        sizes_gpu: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Vectorized equal-size charge-flux polarization Hessian with automatic molecule sub-batching."""
         device = positions.device
@@ -3535,6 +4276,12 @@ class FusedCartesianHeadInference(nn.Module):
         d_idx = torch.arange(n_atoms, device=device, dtype=torch.long)
         off_mask_1 = (d_idx[:, None] != d_idx[None, :])[None, :, :]
         inv_n = 1.0 / float(n_atoms)
+        av_b = atom_valid.reshape(b_mols, n_atoms) if atom_valid is not None else None
+        inv_real_n_all = (
+            (1.0 / sizes_gpu.float().clamp_min(1.0))[:, None, None, None]
+            if sizes_gpu is not None
+            else None
+        )
 
         b_chunk = max(1, self.cf_mol_budget // max(n_atoms * n_atoms, 1))
         if b_chunk >= b_mols:
@@ -3546,13 +4293,21 @@ class FusedCartesianHeadInference(nn.Module):
             J = J.reshape(b_mols, n_atoms * n_atoms, 3).scatter(1, diag_lin, -J.sum(dim=2)).reshape(
                 b_mols, n_atoms, n_atoms, 3
             )
-            J = J - J.sum(dim=1, keepdim=True) * inv_n
+            if av_b is not None and inv_real_n_all is not None:
+                J = torch.where(
+                    av_b[:, :, None, None],
+                    J - J.sum(dim=1, keepdim=True) * inv_real_n_all,
+                    torch.zeros_like(J),
+                )
+            else:
+                J = J - J.sum(dim=1, keepdim=True) * inv_n
 
             pos_b = pos.reshape(b_mols, n_atoms, 3)
             q_b = q_all.reshape(b_mols, n_atoms)
             diff = pos_b[:, :, None, :] - pos_b[:, None, :, :]
             dist = diff.norm(dim=-1)
-            inv_r = torch.where(off_mask_1, 1.0 / dist.clamp_min(1e-8), torch.zeros_like(dist))
+            pair_mask = off_mask_1 & av_b[:, :, None] & av_b[:, None, :] if av_b is not None else off_mask_1
+            inv_r = torch.where(pair_mask, 1.0 / dist.clamp_min(1e-8), torch.zeros_like(dist))
             K_coul = k_const * inv_r
             inv_r3 = inv_r * inv_r * inv_r
             G_phi = k_const * q_b[:, None, :, None] * diff * inv_r3[:, :, :, None]
@@ -3598,13 +4353,26 @@ class FusedCartesianHeadInference(nn.Module):
             J = J.reshape(bc, n_atoms * n_atoms, 3).scatter(1, diag_lin, -J.sum(dim=2)).reshape(
                 bc, n_atoms, n_atoms, 3
             )
-            J = J - J.sum(dim=1, keepdim=True) * inv_n
+            if av_b is not None and inv_real_n_all is not None:
+                av_sub = av_b[m0:m1]
+                J = torch.where(
+                    av_sub[:, :, None, None],
+                    J - J.sum(dim=1, keepdim=True) * inv_real_n_all[m0:m1],
+                    torch.zeros_like(J),
+                )
+            else:
+                J = J - J.sum(dim=1, keepdim=True) * inv_n
 
             pos_b = pos[m0 * n_atoms : m1 * n_atoms].reshape(bc, n_atoms, 3)
             q_b = q_all[m0 * n_atoms : m1 * n_atoms].reshape(bc, n_atoms)
             diff = pos_b[:, :, None, :] - pos_b[:, None, :, :]
             dist = diff.norm(dim=-1)
-            inv_r = torch.where(off_mask_1, 1.0 / dist.clamp_min(1e-8), torch.zeros_like(dist))
+            pair_mask = (
+                off_mask_1 & av_b[m0:m1, :, None] & av_b[m0:m1, None, :]
+                if av_b is not None
+                else off_mask_1
+            )
+            inv_r = torch.where(pair_mask, 1.0 / dist.clamp_min(1e-8), torch.zeros_like(dist))
             K_coul = k_const * inv_r
             inv_r3 = inv_r * inv_r * inv_r
             G_phi = k_const * q_b[:, None, :, None] * diff * inv_r3[:, :, :, None]
@@ -3704,6 +4472,9 @@ class FusedCartesianHeadInference(nn.Module):
         sizes_gpu: torch.Tensor,
         constant: float,
         sigma: float | None,
+        *,
+        atom_valid: torch.Tensor | None = None,
+        pair_valid: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute centered (phi_c, efield) AND analytical fixed-charge Coulomb blocks in one distance pass."""
         n_atoms = int(positions.shape[0])
@@ -3721,7 +4492,7 @@ class FusedCartesianHeadInference(nn.Module):
 
         # Note: delta_ij = pos[j] - pos[i], whereas pos[i] - pos[j] = -delta_ij
         r = dist_ij.clamp_min(1e-8)
-        inv_r = 1.0 / r
+        inv_r = torch.where(pair_valid, 1.0 / r, torch.zeros_like(r)) if pair_valid is not None else (1.0 / r)
         inv_r2 = inv_r * inv_r
         inv_r3 = inv_r2 * inv_r
         qi = charges.index_select(0, i_all)
@@ -3731,7 +4502,13 @@ class FusedCartesianHeadInference(nn.Module):
         phi.index_add_(0, i_all, k * qj * inv_r)
         phi.index_add_(0, j_all, k * qi * inv_r)
         phi_b = phi.reshape(b_mols, n_atoms // b_mols)
-        phi_c = (phi_b - phi_b.mean(dim=1, keepdim=True)).reshape(n_atoms)
+        if atom_valid is not None:
+            av_b = atom_valid.reshape(b_mols, n_atoms // b_mols)
+            phi_b = torch.where(av_b, phi_b, torch.zeros_like(phi_b))
+            phi_mean = phi_b.sum(dim=1, keepdim=True) / sizes_gpu.float().clamp_min(1.0)[:, None]
+            phi_c = torch.where(av_b, phi_b - phi_mean, torch.zeros_like(phi_b)).reshape(n_atoms)
+        else:
+            phi_c = (phi_b - phi_b.mean(dim=1, keepdim=True)).reshape(n_atoms)
 
         # E_i = sum k q_j (x_i - x_j) / r^3 = sum k q_j (-delta_ij) / r^3
         efield.index_add_(0, i_all, (-k * qj * inv_r3)[:, None] * delta_ij)
@@ -3774,7 +4551,59 @@ class FusedCartesianHeadInference(nn.Module):
         *,
         as_tensor: bool | str = True,
     ):
-        """High-throughput dynamic-shape inference for equal-size batches (e.g. B=1..128, N=10..350)."""
+        """High-throughput dynamic-shape inference for equal-size batches (streamed so B=128, N=350 stays < 8 GiB VRAM)."""
+        if (
+            self.dynamic_atom_budget > 0
+            and b_mols > 1
+            and (b_mols * n_atoms) > self.dynamic_atom_budget
+            and as_tensor != "pair-blocks"
+        ):
+            sub_b = max(1, self.dynamic_atom_budget // max(n_atoms, 1))
+            if sub_b < b_mols:
+                dim3 = 3 * n_atoms
+                dense_out = positions.new_empty((b_mols, dim3, dim3))
+                for m0 in range(0, b_mols, sub_b):
+                    m1 = min(m0 + sub_b, b_mols)
+                    a0, a1 = m0 * n_atoms, m1 * n_atoms
+                    dense_out[m0:m1] = self._forward_dynamic_equal_tile(
+                        backbone,
+                        positions[a0:a1],
+                        atomic_numbers[a0:a1],
+                        total_charge[m0:m1],
+                        spin_multiplicity[m0:m1],
+                        m1 - m0,
+                        n_atoms,
+                        as_tensor=True,
+                    )
+                if as_tensor == "packed":
+                    return dense_out.reshape(-1)
+                if as_tensor:
+                    return dense_out
+                return list(dense_out.unbind(0))
+        return self._forward_dynamic_equal_tile(
+            backbone,
+            positions,
+            atomic_numbers,
+            total_charge,
+            spin_multiplicity,
+            b_mols,
+            n_atoms,
+            as_tensor=as_tensor,
+        )
+
+    @torch.no_grad()
+    def _forward_dynamic_equal_tile(
+        self,
+        backbone: FusedOrbBackbone,
+        positions: torch.Tensor,
+        atomic_numbers: torch.Tensor,
+        total_charge: torch.Tensor,
+        spin_multiplicity: torch.Tensor,
+        b_mols: int,
+        n_atoms: int,
+        *,
+        as_tensor: bool | str = True,
+    ):
         device = positions.device
         lay = equal_size_layout_cache(b_mols, n_atoms, str(device))
         i_all, j_all = lay["i"], lay["j"]
@@ -4154,22 +4983,26 @@ class FusedCartesianHeadInference(nn.Module):
         sizes_gpu = lay["sizes_gpu"]
         n_total = b_mols * n_atoms
         p_all = int(i_all.numel())
+        atom_valid = atomic_numbers > 0
+        real_sizes_gpu = atom_valid.reshape(b_mols, n_atoms).sum(dim=1)
 
         ov_total = torch.zeros(1, device=device, dtype=torch.int32)
         if p_all == 0:
             return positions.new_zeros((b_mols, 3 * n_atoms, 3 * n_atoms)), ov_total
 
+        pair_valid_atoms = atom_valid.index_select(0, i_all) & atom_valid.index_select(0, j_all)
         delta_ij = positions.index_select(0, j_all) - positions.index_select(0, i_all)
         dist_ij = delta_ij.norm(dim=-1)
+        read_mask_all = pair_valid_atoms & (dist_ij < self.readout_cutoff)
 
         # 1. Static Readout (< 12 A) & Backbone (< 6 A) Compaction
         if cap_read_u >= p_all:
             read_idx = torch.arange(p_all, device=device, dtype=torch.long)
-            read_valid = dist_ij < self.readout_cutoff
+            read_valid = read_mask_all
             n_act_read = torch.full((1,), p_all, device=device, dtype=torch.int32)
         else:
             read_idx, read_valid, n_act_read, ov_r = compact_mask_static_functional(
-                dist_ij < self.readout_cutoff, cap_read_u
+                read_mask_all, cap_read_u
             )
             ov_total = ov_total + ov_r
 
@@ -4233,18 +5066,19 @@ class FusedCartesianHeadInference(nn.Module):
         bb_sorted_valid = bb_dir_active.index_select(0, bb_perm)
         n_act_bb_dir = bb_sorted_valid.to(torch.int32).sum().unsqueeze(0)
 
-        # 2. Frozen FP16/BF16-Fused Backbone
+        # 2. Frozen FP16/BF16/FP8-Fused Backbone
         orb_layers, edges_final, charges, per_atom_e = backbone.forward_core(
             atomic_numbers,
             bb_senders,
             bb_receivers,
             bb_vectors,
             node_owner,
-            sizes_gpu,
+            real_sizes_gpu,
             total_charge,
             spin_multiplicity,
             edge_valid=bb_sorted_valid,
             n_active_bb=n_act_bb_dir,
+            atom_valid=atom_valid,
             allow_chunk=False,
         )
 
@@ -4274,15 +5108,33 @@ class FusedCartesianHeadInference(nn.Module):
 
         # 3. Electrostatics + Fixed-Charge Coulomb
         phi_c, efield, coul_off, coul_diag = self._electrostatics_and_coulomb_from_geom(
-            positions, charges, i_all, j_all, delta_ij, dist_ij,
-            node_owner, sizes_gpu, backbone.coulomb_constant, backbone.coulomb_sigma,
+            positions,
+            charges,
+            i_all,
+            j_all,
+            delta_ij,
+            dist_ij,
+            node_owner,
+            real_sizes_gpu,
+            backbone.coulomb_constant,
+            backbone.coulomb_sigma,
+            atom_valid=atom_valid,
+            pair_valid=pair_valid_atoms,
         )
 
         # 4. Node Init + Static < 7 A Message Passing
         numbers = atomic_numbers.long()
         h, z_emb, phi_scaled = self._init_node_state(
-            numbers, orb_layers, charges, per_atom_e, phi_c, efield,
-            node_owner, sizes_gpu, total_charge, spin_multiplicity,
+            numbers,
+            orb_layers,
+            charges,
+            per_atom_e,
+            phi_c,
+            efield,
+            node_owner,
+            real_sizes_gpu,
+            total_charge,
+            spin_multiplicity,
         )
 
         msg_mask_in_read = read_valid & (dr < self.msg_cutoff)
@@ -4417,16 +5269,35 @@ class FusedCartesianHeadInference(nn.Module):
                 cf_valid=cf_val,
             )
             pol_off, pol_diag = self._charge_flux_equal_batched(
-                positions, charges, b_mols, n_atoms,
-                node_owner, lay["local_atom"], lay["local_i"], lay["local_j"], lay["pair_mol"],
-                cs, cd, cv, backbone.coulomb_constant,
+                positions,
+                charges,
+                b_mols,
+                n_atoms,
+                node_owner,
+                lay["local_atom"],
+                lay["local_i"],
+                lay["local_j"],
+                lay["pair_mol"],
+                cs,
+                cd,
+                cv,
+                backbone.coulomb_constant,
+                atom_valid=atom_valid,
+                sizes_gpu=real_sizes_gpu,
             )
             blocks = blocks + pol_off
             diagonal = diagonal + pol_diag
 
         if self.use_zbl and backbone.zbl_module is not None:
             zbl_off_sub, zbl_diag = self._zbl_static_blocks(
-                positions, numbers, bi, bj, bb_u_valid, backbone, sizes_gpu, node_owner
+                positions,
+                numbers,
+                bi,
+                bj,
+                bb_u_valid,
+                backbone,
+                real_sizes_gpu.clamp_min(1),
+                node_owner,
             )
             bb_orig = read_idx.index_select(0, bb_in_read)
             blocks = blocks.index_add(0, bb_orig, zbl_off_sub)
@@ -4477,10 +5348,12 @@ class FusedCartesianHeadInference(nn.Module):
         device = positions.device
         i_all, j_all = lay["i"], lay["j"]
         node_owner = lay["node_owner"]
-        sizes_gpu = lay["sizes_gpu"]
         n_total = b_mols * n_atoms
         p_all = int(i_all.numel())
         ov_total = ov_in
+        atom_valid = atomic_numbers > 0
+        real_sizes_gpu = atom_valid.reshape(b_mols, n_atoms).sum(dim=1)
+        pair_valid_atoms = atom_valid.index_select(0, i_all) & atom_valid.index_select(0, j_all)
 
         gated_e = edges_final.float() * self.head.orb_edge_gate.float()
         bb_proj = _eval_tc_linear(gated_e, self.orb_edge_proj_pack)
@@ -4507,14 +5380,32 @@ class FusedCartesianHeadInference(nn.Module):
             pres_u = positions.new_zeros((cap_read_u,)).index_add(0, bb_in_read, pres_b)
 
         phi_c, efield, coul_off, coul_diag = self._electrostatics_and_coulomb_from_geom(
-            positions, charges, i_all, j_all, delta_ij, dist_ij,
-            node_owner, sizes_gpu, backbone.coulomb_constant, backbone.coulomb_sigma,
+            positions,
+            charges,
+            i_all,
+            j_all,
+            delta_ij,
+            dist_ij,
+            node_owner,
+            real_sizes_gpu,
+            backbone.coulomb_constant,
+            backbone.coulomb_sigma,
+            atom_valid=atom_valid,
+            pair_valid=pair_valid_atoms,
         )
 
         numbers = atomic_numbers.long()
         h, z_emb, phi_scaled = self._init_node_state(
-            numbers, orb_layers, charges, per_atom_e, phi_c, efield,
-            node_owner, sizes_gpu, total_charge, spin_multiplicity,
+            numbers,
+            orb_layers,
+            charges,
+            per_atom_e,
+            phi_c,
+            efield,
+            node_owner,
+            real_sizes_gpu,
+            total_charge,
+            spin_multiplicity,
         )
 
         msg_mask_in_read = read_valid & (dr < self.msg_cutoff)
@@ -4651,16 +5542,35 @@ class FusedCartesianHeadInference(nn.Module):
                 cf_valid=cf_val,
             )
             pol_off, pol_diag = self._charge_flux_equal_batched(
-                positions, charges, b_mols, n_atoms,
-                node_owner, lay["local_atom"], lay["local_i"], lay["local_j"], lay["pair_mol"],
-                cs, cd, cv, backbone.coulomb_constant,
+                positions,
+                charges,
+                b_mols,
+                n_atoms,
+                node_owner,
+                lay["local_atom"],
+                lay["local_i"],
+                lay["local_j"],
+                lay["pair_mol"],
+                cs,
+                cd,
+                cv,
+                backbone.coulomb_constant,
+                atom_valid=atom_valid,
+                sizes_gpu=real_sizes_gpu,
             )
             blocks = blocks + pol_off
             diagonal = diagonal + pol_diag
 
         if self.use_zbl and backbone.zbl_module is not None:
             zbl_off_sub, zbl_diag = self._zbl_static_blocks(
-                positions, numbers, bi, bj, bb_u_valid, backbone, sizes_gpu, node_owner
+                positions,
+                numbers,
+                bi,
+                bj,
+                bb_u_valid,
+                backbone,
+                real_sizes_gpu.clamp_min(1),
+                node_owner,
             )
             bb_orig = read_idx.index_select(0, bb_in_read)
             blocks = blocks.index_add(0, bb_orig, zbl_off_sub)
@@ -4693,10 +5603,11 @@ class FusedCartesianHeadInference(nn.Module):
             lay = equal_size_layout_cache(b_mols, n_atoms, str(device))
         i_all, j_all = lay["i"], lay["j"]
         node_owner = lay["node_owner"]
-        sizes_gpu = lay["sizes_gpu"]
         n_total = b_mols * n_atoms
         p_all = int(i_all.numel())
         ov_total = torch.zeros(1, device=device, dtype=torch.int32)
+        atom_valid = atomic_numbers > 0
+        real_sizes_gpu = atom_valid.reshape(b_mols, n_atoms).sum(dim=1)
 
         if p_all == 0:
             orb_layers, edges_final, charges, per_atom_e = backbone.forward_core(
@@ -4705,9 +5616,10 @@ class FusedCartesianHeadInference(nn.Module):
                 j_all,
                 positions.new_empty((0, 3)),
                 node_owner,
-                sizes_gpu,
+                real_sizes_gpu,
                 total_charge,
                 spin_multiplicity,
+                atom_valid=atom_valid,
                 allow_chunk=False,
             )
             e_sr = (
@@ -4716,7 +5628,11 @@ class FusedCartesianHeadInference(nn.Module):
                 else torch.zeros(b_mols, device=device, dtype=torch.float32).index_add(0, node_owner, per_atom_e)
             )
             with torch.no_grad():
-                e_ref_atom = backbone.e_ref_table.index_select(0, atomic_numbers.long())
+                e_ref_atom = torch.where(
+                    atom_valid,
+                    backbone.e_ref_table.index_select(0, atomic_numbers.long()),
+                    torch.zeros(n_total, device=device, dtype=torch.float64),
+                )
                 e_ref_sys = (
                     e_ref_atom.sum().unsqueeze(0)
                     if b_mols == 1
@@ -4724,14 +5640,16 @@ class FusedCartesianHeadInference(nn.Module):
                 )
             return e_sr, e_sr.detach().double() + e_ref_sys, torch.zeros_like(positions), ov_total
 
+        pair_valid_atoms = atom_valid.index_select(0, i_all) & atom_valid.index_select(0, j_all)
         delta_ij = positions.index_select(0, j_all) - positions.index_select(0, i_all)
         dist_ij = torch.sqrt((delta_ij * delta_ij).sum(dim=-1).clamp_min(1e-24))
+        bb_mask_all = pair_valid_atoms & (dist_ij < 6.0)
 
         if cap_bb_u >= p_all:
             bb_idx = torch.arange(p_all, device=device, dtype=torch.long)
-            bb_u_valid = dist_ij < 6.0
+            bb_u_valid = bb_mask_all
         else:
-            bb_idx, bb_u_valid, _, ov_b = compact_mask_static_functional(dist_ij < 6.0, cap_bb_u)
+            bb_idx, bb_u_valid, _, ov_b = compact_mask_static_functional(bb_mask_all, cap_bb_u)
             ov_total = ov_total + ov_b
 
         bi = i_all.index_select(0, bb_idx)
@@ -4770,8 +5688,10 @@ class FusedCartesianHeadInference(nn.Module):
         bb_perm = torch.argsort(raw_key, stable=True)
         bb_senders = raw_s.index_select(0, bb_perm)
         bb_receivers = raw_r.index_select(0, bb_perm)
-        bb_vectors = raw_v.index_select(0, bb_perm)
         bb_sorted_valid = bb_dir_active.index_select(0, bb_perm)
+        bb_vectors = torch.where(
+            bb_sorted_valid.unsqueeze(-1), raw_v.index_select(0, bb_perm), torch.zeros_like(raw_v)
+        )
         n_act_bb_dir = bb_sorted_valid.to(torch.int32).sum().unsqueeze(0)
 
         _, _, charges, per_atom_e = backbone.forward_core(
@@ -4780,11 +5700,12 @@ class FusedCartesianHeadInference(nn.Module):
             bb_receivers,
             bb_vectors,
             node_owner,
-            sizes_gpu,
+            real_sizes_gpu,
             total_charge,
             spin_multiplicity,
             edge_valid=bb_sorted_valid,
             n_active_bb=n_act_bb_dir,
+            atom_valid=atom_valid,
             allow_chunk=False,
         )
 
@@ -4795,11 +5716,13 @@ class FusedCartesianHeadInference(nn.Module):
         )
         if backbone.has_charges:
             q_pair = charges.index_select(0, i_all) * charges.index_select(0, j_all)
+            safe_dist = torch.where(pair_valid_atoms, dist_ij, torch.ones_like(dist_ij))
             if backbone.coulomb_sigma is None:
-                c_pair = q_pair / dist_ij
+                c_pair = q_pair / safe_dist
             else:
                 inv_s = 1.0 / (float(backbone.coulomb_sigma) * math.sqrt(2.0))
-                c_pair = q_pair * torch.erf(dist_ij * inv_s) / dist_ij
+                c_pair = q_pair * torch.erf(safe_dist * inv_s) / safe_dist
+            c_pair = torch.where(pair_valid_atoms, c_pair, torch.zeros_like(c_pair))
             if b_mols == 1:
                 e_coul = (float(backbone.coulomb_constant) * c_pair.sum()).unsqueeze(0)
             else:
@@ -4826,14 +5749,18 @@ class FusedCartesianHeadInference(nn.Module):
                     pair_has_bb,
                     backbone,
                     b_mols,
-                    sizes_gpu,
+                    real_sizes_gpu.clamp_min(1),
                     node_owner,
                 )
             else:
                 e_zbl_f64 = torch.zeros(b_mols, device=device, dtype=torch.float64)
                 f_zbl = torch.zeros_like(positions)
 
-            e_ref_atom = backbone.e_ref_table.index_select(0, atomic_numbers.long())
+            e_ref_atom = torch.where(
+                atom_valid,
+                backbone.e_ref_table.index_select(0, atomic_numbers.long()),
+                torch.zeros(n_total, device=device, dtype=torch.float64),
+            )
             e_ref_sys = (
                 e_ref_atom.sum().unsqueeze(0)
                 if b_mols == 1
@@ -4863,10 +5790,16 @@ class FusedCartesianHeadInference(nn.Module):
             lay = equal_size_layout_cache(b_mols, n_atoms, str(device))
         i_all, j_all = lay["i"], lay["j"]
         node_owner = lay["node_owner"]
-        sizes_gpu = lay["sizes_gpu"]
         n_total = b_mols * n_atoms
         p_all = int(i_all.numel())
         ov_total = torch.zeros(1, device=device, dtype=torch.int32)
+        atom_valid = atomic_numbers > 0
+        real_sizes_gpu = atom_valid.reshape(b_mols, n_atoms).sum(dim=1)
+        pair_valid_atoms = (
+            atom_valid.index_select(0, i_all) & atom_valid.index_select(0, j_all)
+            if p_all > 0
+            else atom_valid.new_empty((0,))
+        )
 
         delta_ij = positions.index_select(0, j_all) - positions.index_select(0, i_all)
         dist_ij = torch.sqrt((delta_ij * delta_ij).sum(dim=-1).clamp_min(1e-24))
@@ -4874,13 +5807,14 @@ class FusedCartesianHeadInference(nn.Module):
         with torch.no_grad():
             dist_det = dist_ij.detach()
             delta_det = delta_ij.detach()
+            read_mask_all = pair_valid_atoms & (dist_det < self.readout_cutoff)
             if cap_read_u >= p_all:
                 read_idx = torch.arange(p_all, device=device, dtype=torch.long)
-                read_valid = dist_det < self.readout_cutoff
+                read_valid = read_mask_all
                 n_act_read = torch.full((1,), p_all, device=device, dtype=torch.int32)
             else:
                 read_idx, read_valid, n_act_read, ov_r = compact_mask_static_functional(
-                    dist_det < self.readout_cutoff, cap_read_u
+                    read_mask_all, cap_read_u
                 )
                 ov_total = ov_total + ov_r
 
@@ -4940,18 +5874,20 @@ class FusedCartesianHeadInference(nn.Module):
             n_act_bb_dir = bb_sorted_valid.to(torch.int32).sum().unsqueeze(0)
 
         # Differentiable edge vectors from `positions` -> `bb_vectors`
-        bb_vectors = positions.index_select(0, bb_receivers) - positions.index_select(0, bb_senders)
+        raw_bb_vec = positions.index_select(0, bb_receivers) - positions.index_select(0, bb_senders)
+        bb_vectors = torch.where(bb_sorted_valid.unsqueeze(-1), raw_bb_vec, torch.zeros_like(raw_bb_vec))
         orb_layers, edges_final, charges, per_atom_e = backbone.forward_core(
             atomic_numbers,
             bb_senders,
             bb_receivers,
             bb_vectors,
             node_owner,
-            sizes_gpu,
+            real_sizes_gpu,
             total_charge,
             spin_multiplicity,
             edge_valid=bb_sorted_valid,
             n_active_bb=n_act_bb_dir,
+            atom_valid=atom_valid,
             allow_chunk=False,
         )
 
@@ -4962,11 +5898,13 @@ class FusedCartesianHeadInference(nn.Module):
         )
         if backbone.has_charges and p_all > 0:
             q_pair = charges.index_select(0, i_all) * charges.index_select(0, j_all)
+            safe_dist = torch.where(pair_valid_atoms, dist_ij, torch.ones_like(dist_ij))
             if backbone.coulomb_sigma is None:
-                c_pair = q_pair / dist_ij
+                c_pair = q_pair / safe_dist
             else:
                 inv_s = 1.0 / (float(backbone.coulomb_sigma) * math.sqrt(2.0))
-                c_pair = q_pair * torch.erf(dist_ij * inv_s) / dist_ij
+                c_pair = q_pair * torch.erf(safe_dist * inv_s) / safe_dist
+            c_pair = torch.where(pair_valid_atoms, c_pair, torch.zeros_like(c_pair))
             if b_mols == 1:
                 e_coul = (float(backbone.coulomb_constant) * c_pair.sum()).unsqueeze(0)
             else:
@@ -4993,14 +5931,18 @@ class FusedCartesianHeadInference(nn.Module):
                     pair_has_bb,
                     backbone,
                     b_mols,
-                    sizes_gpu,
+                    real_sizes_gpu.clamp_min(1),
                     node_owner,
                 )
             else:
                 e_zbl_f64 = torch.zeros(b_mols, device=device, dtype=torch.float64)
                 f_zbl = torch.zeros_like(positions)
 
-            e_ref_atom = backbone.e_ref_table.index_select(0, atomic_numbers.long())
+            e_ref_atom = torch.where(
+                atom_valid,
+                backbone.e_ref_table.index_select(0, atomic_numbers.long()),
+                torch.zeros(n_total, device=device, dtype=torch.float64),
+            )
             e_ref_sys = (
                 e_ref_atom.sum().unsqueeze(0)
                 if b_mols == 1
@@ -5219,16 +6161,21 @@ class FusedCartesianHeadInference(nn.Module):
         b_mols: int,
         n_atoms: int,
         *,
-        atom_budget: int = 8192,
+        atom_budget: int = 2800,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """High-throughput dynamic-shape `(E, F)` across arbitrary `B` (auto-microbatched so `B=128, N=350` never OOMs)."""
-        if b_mols * n_atoms <= atom_budget or b_mols == 1:
+        """High-throughput dynamic-shape `(E, F)` across arbitrary `B` (streamed so `B=128, N=350` stays < 8 GiB VRAM)."""
+        eff_budget = (
+            min(int(atom_budget), int(self.dynamic_atom_budget))
+            if self.dynamic_atom_budget > 0
+            else int(atom_budget)
+        )
+        if b_mols * n_atoms <= eff_budget or b_mols == 1 or eff_budget <= 0:
             return self._ef_subbatch_dynamic_equal(
                 backbone, positions, atomic_numbers, total_charge, spin_multiplicity, b_mols, n_atoms
             )
-        sub_b = max(1, atom_budget // max(1, n_atoms))
-        e_chunks: list[torch.Tensor] = []
-        f_chunks: list[torch.Tensor] = []
+        sub_b = max(1, eff_budget // max(1, n_atoms))
+        e_out = torch.empty((b_mols,), device=positions.device, dtype=torch.float64)
+        f_out = positions.new_empty((b_mols, n_atoms, 3))
         for m0 in range(0, b_mols, sub_b):
             m1 = min(m0 + sub_b, b_mols)
             a0, a1 = m0 * n_atoms, m1 * n_atoms
@@ -5241,9 +6188,9 @@ class FusedCartesianHeadInference(nn.Module):
                 m1 - m0,
                 n_atoms,
             )
-            e_chunks.append(e_c)
-            f_chunks.append(f_c)
-        return torch.cat(e_chunks, dim=0), torch.cat(f_chunks, dim=0)
+            e_out[m0:m1] = e_c
+            f_out[m0:m1] = f_c
+        return e_out, f_out
 
     def forward_efh_dynamic_equal(
         self,
@@ -5259,9 +6206,83 @@ class FusedCartesianHeadInference(nn.Module):
         rigid_table: torch.Tensor | None = None,
         rigid_gate: nn.Module | None = None,
         rigid_steps: int = 6,
+        atom_budget: int = 2800,
+    ):
+        """Single-backbone-pass dynamic `(E, F, H)` (streamed across molecule tiles so B=128, N=350 stays < 8 GiB VRAM)."""
+        tile_budget = (
+            min(int(atom_budget), int(self.dynamic_atom_budget))
+            if self.dynamic_atom_budget > 0
+            else int(atom_budget)
+        )
+        if (
+            tile_budget > 0
+            and b_mols > 1
+            and (b_mols * n_atoms) > tile_budget
+            and as_tensor != "pair-blocks"
+        ):
+            sub_b = max(1, tile_budget // max(n_atoms, 1))
+            if sub_b < b_mols:
+                dim3 = 3 * n_atoms
+                energies_out = torch.empty((b_mols,), device=positions.device, dtype=torch.float64)
+                forces_out = positions.new_empty((b_mols, n_atoms, 3))
+                dense_out = positions.new_empty((b_mols, dim3, dim3))
+                for m0 in range(0, b_mols, sub_b):
+                    m1 = min(m0 + sub_b, b_mols)
+                    a0, a1 = m0 * n_atoms, m1 * n_atoms
+                    e_t, f_t, h_t = self._forward_efh_dynamic_equal_tile(
+                        backbone,
+                        positions[a0:a1],
+                        atomic_numbers[a0:a1],
+                        total_charge[m0:m1],
+                        spin_multiplicity[m0:m1],
+                        m1 - m0,
+                        n_atoms,
+                        as_tensor=True,
+                        rigid_table=rigid_table,
+                        rigid_gate=rigid_gate,
+                        rigid_steps=rigid_steps,
+                        atom_budget=atom_budget,
+                    )
+                    energies_out[m0:m1] = e_t
+                    forces_out[m0:m1] = f_t
+                    dense_out[m0:m1] = h_t
+                if as_tensor == "packed":
+                    return energies_out, forces_out, dense_out.reshape(-1)
+                if as_tensor:
+                    return energies_out, forces_out, dense_out
+                return energies_out, list(forces_out.unbind(0)), list(dense_out.unbind(0))
+
+        return self._forward_efh_dynamic_equal_tile(
+            backbone,
+            positions,
+            atomic_numbers,
+            total_charge,
+            spin_multiplicity,
+            b_mols,
+            n_atoms,
+            as_tensor=as_tensor,
+            rigid_table=rigid_table,
+            rigid_gate=rigid_gate,
+            rigid_steps=rigid_steps,
+            atom_budget=atom_budget,
+        )
+
+    def _forward_efh_dynamic_equal_tile(
+        self,
+        backbone: FusedOrbBackbone,
+        positions: torch.Tensor,
+        atomic_numbers: torch.Tensor,
+        total_charge: torch.Tensor,
+        spin_multiplicity: torch.Tensor,
+        b_mols: int,
+        n_atoms: int,
+        *,
+        as_tensor: bool | str = True,
+        rigid_table: torch.Tensor | None = None,
+        rigid_gate: nn.Module | None = None,
+        rigid_steps: int = 6,
         atom_budget: int = 8192,
     ):
-        """Single-backbone-pass dynamic `(E, F, H)` (with optional `fast_rigid_project_equal`) across arbitrary `B`."""
         device = positions.device
         sub_b = b_mols if (b_mols * n_atoms <= atom_budget or b_mols == 1) else max(1, atom_budget // max(1, n_atoms))
 
@@ -5928,8 +6949,12 @@ def fast_rigid_project_equal(
     t64 = table_f64.double()
     q64, y64 = _fast_basis_pure_tensor(x64, f64, z_b)
     w64, d64 = _fast_rigid_weights(x64, z_b, t64)
+    atom_valid = z_b > 0
+    pair_valid = atom_valid[:, :, None] & atom_valid[:, None, :]
+    w64 = torch.where(pair_valid, w64, torch.zeros_like(w64))
     if gate is not None:
         w = gate(hessian.float(), z_b, forces_b.float(), d64.float(), w64.float()).to(dtype)
+        w = torch.where(pair_valid, w, torch.zeros_like(w))
     else:
         w = w64.to(dtype)
 
@@ -5943,7 +6968,8 @@ def fast_rigid_project_equal(
     gram64 = (w64 @ (atom64.mT @ atom64).flatten(2)).reshape(b_sz, n_at, 6, 6)
     ridge64 = gram64.diagonal(dim1=-2, dim2=-1).amax(-1, keepdim=True) * torch.finfo(dtype).eps
     inactive64 = (q64.square().sum(1) < 0.5).to(torch.float64)
-    inv = _spd_inv_6x6(gram64 + torch.diag_embed(inactive64[:, None, :] + ridge64)).to(dtype)
+    dummy_atom64 = (~atom_valid).to(torch.float64).unsqueeze(-1)
+    inv = _spd_inv_6x6(gram64 + torch.diag_embed(inactive64[:, None, :] + dummy_atom64 + ridge64)).to(dtype)
 
     def _pre(r_in: torch.Tensor) -> torch.Tensor:
         return (r_in.reshape(b_sz, n_at, 3, 6) @ inv).reshape_as(r_in)
@@ -6036,9 +7062,19 @@ class _CapturedEFHGraphEntry:
     static_h: torch.Tensor
 
 
+RAGGED_ATOM_BUCKETS: tuple[int, ...] = (16, 32, 48, 64, 96, 128, 192, 256, 384, 512)
+
+
+def _pick_atom_bucket(max_n: int, buckets: tuple[int, ...] = RAGGED_ATOM_BUCKETS) -> int:
+    for b in buckets:
+        if b >= max_n:
+            return b
+    return max_n
+
+
 class FastHIPOrbPredictor:
     """High-speed inference orchestrator combining FusedOrbBackbone, FusedCartesianHeadInference,
-    single-pass `(E, F)` & `(E, F, H + RigidProjection)`, full-graph `torch.compile`, and `CUDAGraph` replay.
+    single-pass `(E, F)` & `(E, F, H + RigidProjection)`, bucketed ragged `CUDAGraph`s, and streamed sub-batching.
     """
 
     def __init__(
@@ -6050,8 +7086,11 @@ class FastHIPOrbPredictor:
         precision_mode: str = "auto",
         use_compile: bool = True,
         use_cuda_graphs: bool = True,
+        use_ragged_bucket_graphs: bool = True,
+        ragged_atom_buckets: tuple[int, ...] = RAGGED_ATOM_BUCKETS,
         cuda_graph_max_batch: int = 8,
         cuda_graph_max_total_atoms: int = 2800,
+        dynamic_atom_budget: int = 1400,
         readout_pair_chunk: int = 65_536,
         backbone_edge_chunk: int = 262_144,
         msg_edge_chunk: int = 262_144,
@@ -6064,20 +7103,22 @@ class FastHIPOrbPredictor:
         self.device = next(model.head.parameters()).device
         self.precision_mode = str(precision_mode).lower().strip()
         self.bb_lin_mode, self.msg_lin_mode, self.ro_lin_mode = _resolve_linear_modes(
-            backbone_dtype, head_dtype, precision_mode
+            backbone_dtype, head_dtype, precision_mode, device=self.device
         )
-        if self.device.type == "cuda" and "fp16_ozaki2" in (
-            self.bb_lin_mode,
-            self.msg_lin_mode,
-            self.ro_lin_mode,
+        if self.device.type == "cuda" and any(
+            m in ("fp16_ozaki2", "fp8_ozaki3", "fp8_ozaki2")
+            for m in (self.bb_lin_mode, self.msg_lin_mode, self.ro_lin_mode)
         ):
             torch.backends.cuda.matmul.allow_tf32 = False
             torch.backends.cudnn.allow_tf32 = False
             torch.set_float32_matmul_precision("highest")
         self.use_compile = bool(use_compile and self.device.type == "cuda")
         self.use_cuda_graphs = bool(use_cuda_graphs and self.device.type == "cuda")
+        self.use_ragged_bucket_graphs = bool(use_ragged_bucket_graphs)
+        self.ragged_atom_buckets = tuple(int(x) for x in ragged_atom_buckets)
         self.cuda_graph_max_batch = int(cuda_graph_max_batch)
         self.cuda_graph_max_total_atoms = int(cuda_graph_max_total_atoms)
+        self.dynamic_atom_budget = int(dynamic_atom_budget)
         adapter = getattr(model, "adapter", None)
         max_nn = int(getattr(adapter, "max_num_neighbors", 120) or 120) if adapter is not None else 120
 
@@ -6119,6 +7160,7 @@ class FastHIPOrbPredictor:
             max_num_neighbors=max_nn,
             readout_pair_chunk=readout_pair_chunk,
             msg_edge_chunk=msg_edge_chunk,
+            dynamic_atom_budget=dynamic_atom_budget,
         ).to(self.device).eval()
 
         self._graph_cache: dict[tuple[int, int], _CapturedGraphEntry] = {}
@@ -6358,6 +7400,7 @@ class FastHIPOrbPredictor:
         positions_gpu: torch.Tensor,
         b_mols: int,
         n_atoms: int,
+        z_gpu: torch.Tensor | None = None,
     ) -> tuple[int, int, int]:
         p_all = b_mols * (n_atoms * (n_atoms - 1) // 2)
         if p_all <= 2500:
@@ -6365,9 +7408,16 @@ class FastHIPOrbPredictor:
         lay = equal_size_layout_cache(b_mols, n_atoms, str(self.device))
         delta = positions_gpu.index_select(0, lay["j"]) - positions_gpu.index_select(0, lay["i"])
         dist = delta.norm(dim=-1)
-        obs_read = int((dist < self.head_infer.readout_cutoff).sum().item())
-        obs_msg = int((dist < self.head_infer.msg_cutoff).sum().item())
-        obs_bb = int((dist < 6.0).sum().item())
+        if z_gpu is not None:
+            av = z_gpu > 0
+            pv = av.index_select(0, lay["i"]) & av.index_select(0, lay["j"])
+            obs_read = int((pv & (dist < self.head_infer.readout_cutoff)).sum().item())
+            obs_msg = int((pv & (dist < self.head_infer.msg_cutoff)).sum().item())
+            obs_bb = int((pv & (dist < 6.0)).sum().item())
+        else:
+            obs_read = int((dist < self.head_infer.readout_cutoff).sum().item())
+            obs_msg = int((dist < self.head_infer.msg_cutoff).sum().item())
+            obs_bb = int((dist < 6.0).sum().item())
         cap_read = self._round_cap(obs_read, p_all, margin=1.40, floor_val=512)
         cap_msg = min(cap_read, self._round_cap(obs_msg, p_all, margin=1.45, floor_val=512))
         cap_bb = min(cap_read, self._round_cap(obs_bb, p_all, margin=1.45, floor_val=512))
@@ -6665,6 +7715,61 @@ class FastHIPOrbPredictor:
         pos_g, z_g, q_g, s_g = self._transfer_equal_host_batch(pos_np, z_np, q_np, s_np, b_mols, n0)
         return pos_g, z_g, q_g, s_g, b_mols, n0
 
+    def _try_stage_ragged_bucketed_ase(
+        self,
+        atoms_list: list,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int, list[int]] | None:
+        """Stage a ragged non-PBC `list[ase.Atoms]` into a bucketed `(B, N_bucket)` static batch with `Z=0` padding.
+
+        Eliminates per-step graph construction and Python/ASE overhead on ragged reaction-discovery trajectories
+        (e.g. `20..75` atom TS/IRC batches) by replaying a pre-captured `(B, N_bucket)` CUDA Graph with 0-ULP dummy masking.
+        """
+        if not self.use_ragged_bucket_graphs:
+            return None
+        b_mols = len(atoms_list)
+        if b_mols < 1:
+            return None
+        sizes: list[int] = []
+        for a in atoms_list:
+            if bool(np.any(a.pbc)):
+                return None
+            n_a = len(a)
+            if n_a <= 0 or n_a > 512:
+                return None
+            sizes.append(n_a)
+
+        max_n = max(sizes)
+        min_n = min(sizes)
+        n_pad = _pick_atom_bucket(max_n, self.ragged_atom_buckets)
+        # Note: if batch is already equal-size, `_try_stage_equal_ase` handles it unless caller explicitly disabled equal fast-path
+        if min_n == max_n and n_pad == max_n:
+            return None
+
+        fits_static_graph = (
+            b_mols <= self.cuda_graph_max_batch
+            and (b_mols * n_pad) <= self.cuda_graph_max_total_atoms
+        )
+        if not fits_static_graph:
+            return None
+
+        pos_np = np.zeros((b_mols * n_pad, 3), dtype=np.float32)
+        z_np = np.zeros((b_mols * n_pad,), dtype=np.int64)
+        q_np = np.empty((b_mols,), dtype=np.float32)
+        s_np = np.empty((b_mols,), dtype=np.float32)
+        dummy_x = 1000.0 + 20.0 * np.arange(n_pad, dtype=np.float32)
+        for idx, (a, n_m) in enumerate(zip(atoms_list, sizes)):
+            st = idx * n_pad
+            ed = st + n_m
+            pos_np[st:ed] = a.positions
+            if n_m < n_pad:
+                pos_np[ed : st + n_pad, 0] = dummy_x[n_m:]
+            z_np[st:ed] = a.numbers
+            q_np[idx] = float(a.info.get("charge", 0.0))
+            s_np[idx] = float(a.info.get("spin", 1.0))
+
+        pos_g, z_g, q_g, s_g = self._transfer_equal_host_batch(pos_np, z_np, q_np, s_np, b_mols, n_pad)
+        return pos_g, z_g, q_g, s_g, b_mols, n_pad, sizes
+
     def predict_energy_forces_equal_tensors(
         self,
         positions: torch.Tensor,
@@ -6687,7 +7792,7 @@ class FastHIPOrbPredictor:
             key = (b_mols, n_atoms)
             entry = self._ef_graph_cache.get(key)
             if entry is None:
-                _, _, cap_bb = self._estimate_initial_caps(positions.detach(), b_mols, n_atoms)
+                _, _, cap_bb = self._estimate_initial_caps(positions.detach(), b_mols, n_atoms, atomic_numbers)
                 entry = self._capture_ef_graph(
                     positions, atomic_numbers, total_charge, spin_multiplicity, b_mols, n_atoms, cap_bb
                 )
@@ -6703,7 +7808,7 @@ class FastHIPOrbPredictor:
                 torch.cuda.current_stream(self.device).synchronize()
                 if int(entry.pinned_overflow_cpu[0].item()) != 0:
                     p_all = b_mols * (n_atoms * (n_atoms - 1) // 2)
-                    _, _, est_bb = self._estimate_initial_caps(positions.detach(), b_mols, n_atoms)
+                    _, _, est_bb = self._estimate_initial_caps(positions.detach(), b_mols, n_atoms, atomic_numbers)
                     new_bb = min(p_all, max(est_bb, entry.cap_bb_u + 512, int(entry.cap_bb_u * 1.6)))
                     entry = self._capture_ef_graph(
                         positions, atomic_numbers, total_charge, spin_multiplicity, b_mols, n_atoms, new_bb
@@ -6757,7 +7862,7 @@ class FastHIPOrbPredictor:
             key = (b_mols, n_atoms, do_proj)
             entry = self._efh_graph_cache.get(key)
             if entry is None:
-                caps = self._estimate_initial_caps(positions.detach(), b_mols, n_atoms)
+                caps = self._estimate_initial_caps(positions.detach(), b_mols, n_atoms, atomic_numbers)
                 entry = self._capture_efh_graph(
                     positions, atomic_numbers, total_charge, spin_multiplicity, b_mols, n_atoms, caps, do_proj
                 )
@@ -6773,7 +7878,7 @@ class FastHIPOrbPredictor:
                 torch.cuda.current_stream(self.device).synchronize()
                 if int(entry.pinned_overflow_cpu[0].item()) != 0:
                     p_all = b_mols * (n_atoms * (n_atoms - 1) // 2)
-                    est_caps = self._estimate_initial_caps(positions.detach(), b_mols, n_atoms)
+                    est_caps = self._estimate_initial_caps(positions.detach(), b_mols, n_atoms, atomic_numbers)
                     new_caps = (
                         min(p_all, max(est_caps[0], entry.cap_read_u + 512, int(entry.cap_read_u * 1.6))),
                         min(p_all, max(est_caps[1], entry.cap_msg_u + 512, int(entry.cap_msg_u * 1.6))),
@@ -6851,7 +7956,7 @@ class FastHIPOrbPredictor:
             key = (b_mols, n_atoms)
             entry = self._graph_cache.get(key)
             if entry is None:
-                caps = self._estimate_initial_caps(positions, b_mols, n_atoms)
+                caps = self._estimate_initial_caps(positions, b_mols, n_atoms, atomic_numbers)
                 entry = self._capture_graph(
                     positions, atomic_numbers, total_charge, spin_multiplicity, b_mols, n_atoms, caps
                 )
@@ -6866,7 +7971,7 @@ class FastHIPOrbPredictor:
                 torch.cuda.current_stream(self.device).synchronize()
                 if int(entry.pinned_overflow_cpu[0].item()) != 0:
                     p_all = b_mols * (n_atoms * (n_atoms - 1) // 2)
-                    est_caps = self._estimate_initial_caps(positions, b_mols, n_atoms)
+                    est_caps = self._estimate_initial_caps(positions, b_mols, n_atoms, atomic_numbers)
                     new_caps = (
                         min(p_all, max(est_caps[0], entry.cap_read_u + 512, int(entry.cap_read_u * 1.6))),
                         min(p_all, max(est_caps[1], entry.cap_msg_u + 512, int(entry.cap_msg_u * 1.6))),
@@ -6884,11 +7989,21 @@ class FastHIPOrbPredictor:
                 return dense
             return list(dense.unbind(0))
 
+        if (not self.use_cuda_graphs) and can_static_small and bool((atomic_numbers == 0).any()):
+            caps = self._estimate_initial_caps(positions, b_mols, n_atoms, atomic_numbers)
+            c_fn = self._build_static_callable(b_mols, n_atoms, caps)
+            dense, _ = c_fn(positions, atomic_numbers, total_charge, spin_multiplicity)
+            if as_tensor == "packed":
+                return dense.reshape(-1)
+            if as_tensor:
+                return dense
+            return list(dense.unbind(0))
+
         if self.use_compile and (not self.use_cuda_graphs) and can_static_small:
             key = (b_mols, n_atoms)
             cached = self._compiled_static_cache.get(key)
             if cached is None:
-                caps = self._estimate_initial_caps(positions, b_mols, n_atoms)
+                caps = self._estimate_initial_caps(positions, b_mols, n_atoms, atomic_numbers)
                 p_all = b_mols * (n_atoms * (n_atoms - 1) // 2)
                 can_ov = (caps[0] < p_all) or (caps[1] < p_all) or (caps[2] < p_all)
                 ov_gpu = torch.zeros(1, device=self.device, dtype=torch.int32)
@@ -6899,7 +8014,7 @@ class FastHIPOrbPredictor:
             dense, ov_out = c_fn(positions, atomic_numbers, total_charge, spin_multiplicity)
             if can_ov and int(ov_out[0].item()) != 0:
                 p_all = b_mols * (n_atoms * (n_atoms - 1) // 2)
-                est_caps = self._estimate_initial_caps(positions, b_mols, n_atoms)
+                est_caps = self._estimate_initial_caps(positions, b_mols, n_atoms, atomic_numbers)
                 new_caps = (
                     min(p_all, max(est_caps[0], caps[0] + 512, int(caps[0] * 1.6))),
                     min(p_all, max(est_caps[1], caps[1] + 512, int(caps[1] * 1.6))),
@@ -6952,6 +8067,40 @@ class FastHIPOrbPredictor:
                 clone_output=clone_output,
             )
 
+        staged_rag = self._try_stage_ragged_bucketed_ase(atoms_list)
+        if staged_rag is not None:
+            pos_g, z_g, q_g, s_g, b_mols, n_pad, sizes = staged_rag
+            if self.use_cuda_graphs and pos_g.is_cuda:
+                e_pad, f_pad = self.predict_energy_forces_equal_tensors(
+                    pos_g,
+                    z_g,
+                    q_g,
+                    s_g,
+                    b_mols,
+                    n_pad,
+                    as_tensor=True,
+                    fp64_energy=fp64_energy,
+                    clone_output=clone_output,
+                )
+            else:
+                cap_bb = b_mols * (n_pad * (n_pad - 1) // 2)
+                pos_req = pos_g.detach().clone().requires_grad_(True)
+                with torch.enable_grad():
+                    e_int, e_tot, f_zbl, _ = self.head_infer.forward_ef_only_static_functional(
+                        self.backbone, pos_req, z_g, q_g, s_g, b_mols, n_pad, cap_bb
+                    )
+                    if cap_bb > 0 and e_int.requires_grad:
+                        g_pos = torch.autograd.grad(e_int.sum(), pos_req, create_graph=False)[0]
+                        f_pad = (-g_pos.detach() + f_zbl).reshape(b_mols, n_pad, 3)
+                    else:
+                        f_pad = torch.zeros((b_mols, n_pad, 3), device=self.device, dtype=torch.float32)
+                e_pad = e_tot if fp64_energy else e_tot.float()
+            f_list = [
+                f_pad[m, :n_m].clone() if clone_output else f_pad[m, :n_m]
+                for m, n_m in enumerate(sizes)
+            ]
+            return e_pad, f_list
+
         # Ragged fallback through differentiable FusedOrbBackbone
         e_out, f_list, _ = self._ragged_efh_from_ase(
             atoms_list, compute_hessian=False, project_rigid=False, fp64_energy=fp64_energy
@@ -6989,6 +8138,56 @@ class FastHIPOrbPredictor:
                 fp64_energy=fp64_energy,
                 clone_output=clone_output,
             )
+
+        staged_rag = self._try_stage_ragged_bucketed_ase(atoms_list)
+        if staged_rag is not None and as_tensor != "pair-blocks":
+            pos_g, z_g, q_g, s_g, b_mols, n_pad, sizes = staged_rag
+            if self.use_cuda_graphs and pos_g.is_cuda:
+                e_pad, f_pad, h_pad = self.predict_energy_forces_hessian_equal_tensors(
+                    pos_g,
+                    z_g,
+                    q_g,
+                    s_g,
+                    b_mols,
+                    n_pad,
+                    as_tensor=True,
+                    project_rigid=do_proj,
+                    fp64_energy=fp64_energy,
+                    clone_output=clone_output,
+                )
+            else:
+                cap_p = b_mols * (n_pad * (n_pad - 1) // 2)
+                ef_stage, head_stage = self._build_efh_static_callables(
+                    b_mols, n_pad, (cap_p, cap_p, cap_p), do_proj
+                )
+                pos_req = pos_g.detach().clone().requires_grad_(True)
+                with torch.enable_grad():
+                    res = ef_stage(pos_req, z_g, q_g, s_g)
+                    e_int, e_tot, f_zbl = res[0], res[1], res[2]
+                    if cap_p > 0 and e_int.requires_grad:
+                        g_pos = torch.autograd.grad(e_int.sum(), pos_req, create_graph=False)[0]
+                        f_pad = (-g_pos.detach() + f_zbl).reshape(b_mols, n_pad, 3)
+                    else:
+                        f_pad = torch.zeros((b_mols, n_pad, 3), device=self.device, dtype=torch.float32)
+                with torch.no_grad():
+                    h_pad, _ = head_stage(
+                        pos_req.detach(), z_g, q_g, s_g, f_pad, *res[3:]
+                    )
+                e_pad = e_tot if fp64_energy else e_tot.float()
+
+            f_list = [
+                f_pad[m, :n_m].clone() if clone_output else f_pad[m, :n_m]
+                for m, n_m in enumerate(sizes)
+            ]
+            h_list = [
+                h_pad[m, : 3 * n_m, : 3 * n_m].clone()
+                if clone_output
+                else h_pad[m, : 3 * n_m, : 3 * n_m]
+                for m, n_m in enumerate(sizes)
+            ]
+            if as_tensor == "packed":
+                return e_pad, f_list, torch.cat([hm.reshape(-1) for hm in h_list], dim=0)
+            return e_pad, f_list, h_list
 
         e_out, f_list, h_list = self._ragged_efh_from_ase(
             atoms_list, compute_hessian=True, project_rigid=do_proj, fp64_energy=fp64_energy
@@ -7195,6 +8394,28 @@ class FastHIPOrbPredictor:
                 pos_g, z_g, q_g, s_g, b_mols, n0, as_tensor=as_tensor, clone_output=clone_output
             )
 
+        staged_rag = self._try_stage_ragged_bucketed_ase(atoms_list)
+        if staged_rag is not None and as_tensor != "pair-blocks":
+            pos_g, z_g, q_g, s_g, b_mols, n_pad, sizes = staged_rag
+            if self.use_cuda_graphs and pos_g.is_cuda:
+                h_pad = self.predict_equal_tensors(
+                    pos_g, z_g, q_g, s_g, b_mols, n_pad, as_tensor=True, clone_output=clone_output
+                )
+            else:
+                caps = self._estimate_initial_caps(pos_g, b_mols, n_pad, z_g)
+                h_pad, _ = self.head_infer.forward_static_equal_functional(
+                    self.backbone, pos_g, z_g, q_g, s_g, b_mols, n_pad, *caps
+                )
+            h_list = [
+                h_pad[m, : 3 * n_m, : 3 * n_m].clone()
+                if clone_output
+                else h_pad[m, : 3 * n_m, : 3 * n_m]
+                for m, n_m in enumerate(sizes)
+            ]
+            if as_tensor == "packed":
+                return torch.cat([hm.reshape(-1) for hm in h_list], dim=0)
+            return h_list
+
         from hip_orb.graphs import canonical_message_graph, refresh_message_vectors
 
         graph = refresh_message_vectors(
@@ -7223,6 +8444,43 @@ class FastHIPOrbPredictor:
                 return self.predict_equal_tensors(
                     pos, z, q_tot, s_mult, b_mols, n0, as_tensor=as_tensor, clone_output=True
                 )
+
+        sizes = [int(v) for v in n_node.tolist()]
+        cell = graph.system_features.get("cell")
+        has_pbc = cell is not None and bool((cell.abs() > 0).any())
+        if (
+            self.use_ragged_bucket_graphs
+            and (not has_pbc)
+            and b_mols >= 2
+            and as_tensor != "pair-blocks"
+            and min(sizes) > 0
+            and max(sizes) <= 512
+        ):
+            n_pad = _pick_atom_bucket(max(sizes), self.ragged_atom_buckets)
+            if b_mols <= self.cuda_graph_max_batch and (b_mols * n_pad) <= self.cuda_graph_max_total_atoms:
+                pos_pad = pos.new_zeros((b_mols * n_pad, 3))
+                dummy_x = 1000.0 + 20.0 * torch.arange(n_pad, device=pos.device, dtype=pos.dtype)
+                pos_pad[:, 0] = dummy_x.repeat(b_mols)
+                z_pad = z.new_zeros((b_mols * n_pad,))
+                cur = 0
+                for m, n_m in enumerate(sizes):
+                    st = m * n_pad
+                    pos_pad[st : st + n_m] = pos[cur : cur + n_m]
+                    z_pad[st : st + n_m] = z[cur : cur + n_m]
+                    cur += n_m
+                if self.use_cuda_graphs and pos.is_cuda:
+                    h_pad = self.predict_equal_tensors(
+                        pos_pad, z_pad, q_tot, s_mult, b_mols, n_pad, as_tensor=True, clone_output=True
+                    )
+                else:
+                    caps = self._estimate_initial_caps(pos_pad, b_mols, n_pad, z_pad)
+                    h_pad, _ = self.head_infer.forward_static_equal_functional(
+                        self.backbone, pos_pad, z_pad, q_tot, s_mult, b_mols, n_pad, *caps
+                    )
+                h_list = [h_pad[m, : 3 * n_m, : 3 * n_m].contiguous() for m, n_m in enumerate(sizes)]
+                if as_tensor == "packed":
+                    return torch.cat([hm.reshape(-1) for hm in h_list], dim=0)
+                return h_list
 
         from dataclasses import dataclass as _dc
 

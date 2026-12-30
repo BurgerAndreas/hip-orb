@@ -1413,8 +1413,10 @@ class CartesianTensorHIPOrb(nn.Module):
         precision_mode: str = "auto",
         use_compile: bool = True,
         use_cuda_graphs: bool = True,
+        use_ragged_bucket_graphs: bool = True,
         cuda_graph_max_batch: int = 8,
         cuda_graph_max_total_atoms: int = 2800,
+        dynamic_atom_budget: int = 1400,
         readout_pair_chunk: int = 65_536,
         backbone_edge_chunk: int = 262_144,
         msg_edge_chunk: int = 262_144,
@@ -1423,18 +1425,22 @@ class CartesianTensorHIPOrb(nn.Module):
         project_rigid: bool = False,
         rigid_steps: int = 6,
     ):
-        """Enable FP16/BF16-fused backbone, factored V2 head, full-graph compile & CUDA Graph capture.
+        """Enable FP16/BF16/FP8-fused backbone, factored V2 head, full-graph compile & CUDA Graph capture.
 
         `precision_mode` controls the speed-accuracy tradeoff on Tensor Cores:
           - `"auto"` / `"rescaled"` (default): 1-GEMM power-of-2 row-rescaled FP16/BF16 -> FP32 epilogue,
             FP32 norms/residuals/L2-node tensors, and exact `max_num_neighbors` kNN truncation (~1.0x peak speed).
-          - `"fp16_accurate"`: 1-GEMM rescaled FP16 on Backbone & MessageBlocks + 2-split Ozaki `FP16x2 -> FP32`
-            on PairReadout V2 (~50x lower error vs naive FP16 with minimal latency overhead).
+          - `"fp16_accurate"`: 2-split Ozaki `FP16x2 -> FP32` on Backbone + PairReadout V2 + 1-GEMM rescaled FP16
+            on MessageBlocks (~50x lower error vs naive FP16 with minimal latency overhead).
           - `"fp16_ozaki2"`: Full 2-split Ozaki `FP16x2 -> FP32` across all linear layers (~34,000x lower max error,
             strict-FP32 accuracy running 100% on FP16 Tensor Cores).
+          - `"fp8_accurate"`: Native Ada/Hopper `FP8` (`e4m3fn`) 3-split Ozaki on Backbone + PairReadout V2 and
+            2-split Ozaki `FP8` on MessageBlocks (gracefully falls back to `fp16_accurate` on `sm_80` A100 / CPU).
+          - `"fp8_ozaki3"`: Full 3-split Ozaki `FP8_e4m3x3 -> FP32` across all 114 GEMMs on Ada/Hopper `FP8`
+            Tensor Cores (~16-bit precision, gracefully falls back to `fp16_ozaki2` on `sm_80` A100 / CPU).
 
         Pass `rigid_table=ckpt["table"]` and `project_rigid=True` to fuse single-pass conservative forces `F = -dE/dR`
-        and pure-tensor force-consistent `RigidProjection` directly into the CUDA Graph!
+        and pure-tensor force-consistent `RigidProjection` directly into the CUDA Graph (including bucketed ragged batches)!
         """
         from hip_orb.fast_inference import FastHIPOrbPredictor
 
@@ -1449,8 +1455,10 @@ class CartesianTensorHIPOrb(nn.Module):
             precision_mode=precision_mode,
             use_compile=use_compile,
             use_cuda_graphs=use_cuda_graphs,
+            use_ragged_bucket_graphs=use_ragged_bucket_graphs,
             cuda_graph_max_batch=cuda_graph_max_batch,
             cuda_graph_max_total_atoms=cuda_graph_max_total_atoms,
+            dynamic_atom_budget=dynamic_atom_budget,
             readout_pair_chunk=readout_pair_chunk,
             backbone_edge_chunk=backbone_edge_chunk,
             msg_edge_chunk=msg_edge_chunk,

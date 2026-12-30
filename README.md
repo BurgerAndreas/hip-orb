@@ -45,7 +45,14 @@ model = CartesianTensorHIPOrb.pretrained(
 )
 model.head.load_state_dict(saved["head"], strict=True)
 model.eval().requires_grad_(False)
-projector = RigidProjection(saved["table"], steps=6).to("cuda").eval()
+model.enable_fast_inference(
+    backbone_dtype="fp16",
+    head_dtype="fp16",
+    precision_mode="fp16_accurate",  # or "rescaled", "fp16_ozaki2", "fp8_ozaki3"
+    rigid_table=saved["table"],
+    project_rigid=True,
+)
+# energies, forces, hessians = model.predict_energy_forces_hessian(atoms_list)
 ```
 
 Or use [`HIPO`](https://github.com/BurgerAndreas/HIPO) for batched GPU geometry optimization, NEB, P-RFO transition-state search, and IRC:
