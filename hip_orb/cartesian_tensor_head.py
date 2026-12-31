@@ -1606,6 +1606,85 @@ class CartesianTensorHIPOrb(nn.Module):
         h_list = list(h_raw.unbind(0)) if isinstance(h_raw, torch.Tensor) else h_raw
         return energies, f_splits, h_list
 
+    def _require_fast_predictor_for_padded(self):
+        pred = getattr(self, "_fast_predictor", None)
+        if pred is None or self.training:
+            pred = self.enable_fast_inference(
+                backbone_dtype="fp32",
+                head_dtype="fp32",
+                precision_mode="rescaled",
+                use_compile=False,
+                use_cuda_graphs=False,
+                project_rigid=getattr(self, "rigid_table", None) is not None,
+            )
+        return pred
+
+    @torch.no_grad()
+    def predict_padded_tensors(
+        self,
+        positions_b: torch.Tensor,
+        numbers_b: torch.Tensor,
+        total_charge: torch.Tensor | float | int | None = None,
+        spin_multiplicity: torch.Tensor | float | int | None = None,
+        *,
+        project_rigid: bool | None = None,
+        clone_output: bool = False,
+    ) -> torch.Tensor:
+        """Predict padded dense Hessians `[B, 3W, 3W]` directly from GPU `(B, W, 3)` positions & `(B, W)` `Z` (`Z=0` padding)."""
+        pred = self._require_fast_predictor_for_padded()
+        return pred.predict_padded_tensors(
+            positions_b,
+            numbers_b,
+            total_charge,
+            spin_multiplicity,
+            project_rigid=project_rigid,
+            clone_output=clone_output,
+        )
+
+    def predict_energy_forces_padded_tensors(
+        self,
+        positions_b: torch.Tensor,
+        numbers_b: torch.Tensor,
+        total_charge: torch.Tensor | float | int | None = None,
+        spin_multiplicity: torch.Tensor | float | int | None = None,
+        *,
+        fp64_energy: bool = True,
+        clone_output: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Predict padded energies `[B]` & conservative forces `[B, W, 3]` directly from GPU `(B, W, 3)` & `(B, W)` tensors."""
+        pred = self._require_fast_predictor_for_padded()
+        return pred.predict_energy_forces_padded_tensors(
+            positions_b,
+            numbers_b,
+            total_charge,
+            spin_multiplicity,
+            fp64_energy=fp64_energy,
+            clone_output=clone_output,
+        )
+
+    def predict_energy_forces_hessian_padded_tensors(
+        self,
+        positions_b: torch.Tensor,
+        numbers_b: torch.Tensor,
+        total_charge: torch.Tensor | float | int | None = None,
+        spin_multiplicity: torch.Tensor | float | int | None = None,
+        *,
+        project_rigid: bool | None = None,
+        fp64_energy: bool = True,
+        clone_output: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Single-backbone-pass padded `(E [B], F [B, W, 3], H [B, 3W, 3W])` directly from GPU tensors (`0` ASE/NumPy)."""
+        pred = self._require_fast_predictor_for_padded()
+        return pred.predict_energy_forces_hessian_padded_tensors(
+            positions_b,
+            numbers_b,
+            total_charge,
+            spin_multiplicity,
+            project_rigid=project_rigid,
+            fp64_energy=fp64_energy,
+            clone_output=clone_output,
+        )
+
     def features(self, graph, *, sizes=None, base_out=None):
         from hip_orb.equivariant_head import EquivariantHIPOrb
 

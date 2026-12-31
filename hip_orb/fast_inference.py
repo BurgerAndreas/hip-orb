@@ -1254,7 +1254,7 @@ def _select_gemm_tile_config(
     """
     if arch == "sm90":
         bm = 64 if m <= 512 else 128
-        bn = 32 if n <= 32 else (64 if (n <= 64 or m <= 64) else 128)
+        bn = 32 if n <= 32 else (64 if (n <= 64 or m <= 64 or is_fp8) else 128)
         if is_fp8:
             bk = 64 if (k >= 128 and m > 64) else 32
         else:
@@ -2835,13 +2835,36 @@ class FusedOrbBackbone(nn.Module):
         node_in = self.atom_emb_weight.index_select(0, atomic_numbers.long())
         nodes = _eval_packed_mlp(node_in, *self.enc_node)
 
-        feat_fn = (
-            self._compiled_featurize_dyn
-            if (allow_chunk and (not grad_on) and getattr(self, "_compiled_featurize_dyn", None) is not None)
-            else self._featurize_edges
-        )
-        edge_in, cutoff = feat_fn(vectors, edge_valid=edge_valid)
-        edges = self._eval_edge_fn_chunked(edge_in, allow_chunk=(allow_chunk and not grad_on))
+        grad_ckpt = bool(grad_on and allow_chunk and e_count > self.edge_chunk)
+        if grad_ckpt:
+            from torch.utils.checkpoint import checkpoint as _ckpt
+
+            def _enc_tile(v_tile: torch.Tensor):
+                ei_t, co_t = self._featurize_edges(v_tile, edge_valid=None)
+                ed_t = _eval_packed_mlp(ei_t, *self.enc_edge)
+                return ed_t, co_t
+
+            e_parts: list[torch.Tensor] = []
+            c_parts: list[torch.Tensor] = []
+            for st in range(0, e_count, self.edge_chunk):
+                ed = min(st + self.edge_chunk, e_count)
+                ed_c, co_c = _ckpt(_enc_tile, vectors[st:ed], use_reentrant=False)
+                if edge_valid is not None:
+                    ev_c = edge_valid[st:ed].unsqueeze(-1)
+                    ed_c = torch.where(ev_c, ed_c, torch.zeros_like(ed_c))
+                    co_c = torch.where(ev_c, co_c, torch.zeros_like(co_c))
+                e_parts.append(ed_c)
+                c_parts.append(co_c)
+            edges = torch.cat(e_parts, dim=0)
+            cutoff = torch.cat(c_parts, dim=0)
+        else:
+            feat_fn = (
+                self._compiled_featurize_dyn
+                if (allow_chunk and (not grad_on) and getattr(self, "_compiled_featurize_dyn", None) is not None)
+                else self._featurize_edges
+            )
+            edge_in, cutoff = feat_fn(vectors, edge_valid=edge_valid)
+            edges = self._eval_edge_fn_chunked(edge_in, allow_chunk=(allow_chunk and not grad_on))
 
         cond_sys = (
             self._condition_systems(total_charge, spin_multiplicity)
@@ -2875,7 +2898,46 @@ class FusedOrbBackbone(nn.Module):
                     proj_r = node_sr[:, h_mid:]
                     _, p_l1, p_l2 = st_cfg["e_lins"]
 
-                    if grad_on:
+                    if grad_ckpt:
+                        from torch.utils.checkpoint import checkpoint as _ckpt
+
+                        def _edge_upd_tile(
+                            e_tile: torch.Tensor,
+                            ps_all: torch.Tensor,
+                            pr_all: torch.Tensor,
+                            s_tile: torch.Tensor,
+                            r_tile: torch.Tensor,
+                            _sc=st_cfg,
+                            _l1=p_l1,
+                            _l2=p_l2,
+                        ) -> torch.Tensor:
+                            pe = _eval_tc_linear(e_tile, _sc["w_e"])
+                            h1_t = F.silu(pe + ps_all.index_select(0, s_tile) + pr_all.index_select(0, r_tile))
+                            h2_t = _eval_tc_linear(h1_t, _l1, act="silu")
+                            re_t = _eval_tc_linear(h2_t, _l2)
+                            return (
+                                F.rms_norm(re_t, (d,), _sc["e_nw"], _sc["e_eps"])
+                                if _sc["e_rms"]
+                                else F.layer_norm(re_t, (d,), _sc["e_nw"], _sc["e_nb"], _sc["e_eps"])
+                            )
+
+                        upd_parts: list[torch.Tensor] = []
+                        for c_st in range(0, e_count, self.edge_chunk):
+                            c_ed = min(c_st + self.edge_chunk, e_count)
+                            u_c = _ckpt(
+                                _edge_upd_tile,
+                                edges[c_st:c_ed],
+                                proj_s,
+                                proj_r,
+                                send_l[c_st:c_ed],
+                                recv_l[c_st:c_ed],
+                                use_reentrant=False,
+                            )
+                            if edge_valid is not None:
+                                u_c = torch.where(edge_valid[c_st:c_ed].unsqueeze(-1), u_c, torch.zeros_like(u_c))
+                            upd_parts.append(u_c)
+                        upd_edges = torch.cat(upd_parts, dim=0)
+                    elif grad_on:
                         pre_e = _eval_tc_linear(edges, st_cfg["w_e"])
                         z_l0 = pre_e + proj_s.index_select(0, send_l) + proj_r.index_select(0, recv_l)
                         h1 = F.silu(z_l0)
@@ -3783,7 +3845,7 @@ def _fast_decompose_3x3_and_p(h: torch.Tensor):
     x = h[:, :9, :]
     p = h[:, 9:12, :]
     s = (x[:, 0:1, :] + x[:, 4:5, :] + x[:, 8:9, :]) * (1.0 / 3.0)
-    xt = x[:, (0, 3, 6, 1, 4, 7, 2, 5, 8), :]
+    xt = x.reshape(-1, 3, 3, x.shape[-1]).transpose(1, 2).reshape_as(x)
     a_mat = 0.5 * (x - xt)
     s_mat = 0.5 * (x + xt)
     s_trless = torch.cat(
@@ -8040,6 +8102,358 @@ class FastHIPOrbPredictor:
             n_atoms,
             as_tensor=as_tensor,
         )
+
+    def _prepare_padded_gpu_inputs(
+        self,
+        positions_b: torch.Tensor,
+        numbers_b: torch.Tensor,
+        total_charge: torch.Tensor | float | int | None = None,
+        spin_multiplicity: torch.Tensor | float | int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int, int, bool]:
+        """Stage GPU-resident `(B, W, 3)` positions + `(B, W)` atomic numbers (`Z = 0` dummy padding) with zero ASE/NumPy."""
+        pos_in = torch.as_tensor(positions_b, device=self.device, dtype=torch.float32)
+        z_in = torch.as_tensor(numbers_b, device=self.device, dtype=torch.long)
+        if pos_in.ndim != 3 or pos_in.shape[2] != 3:
+            raise ValueError(f"Expected positions_b of shape (B, W, 3), got {tuple(pos_in.shape)}")
+        if z_in.ndim != 2 or z_in.shape != pos_in.shape[:2]:
+            raise ValueError(f"Expected numbers_b of shape {tuple(pos_in.shape[:2])}, got {tuple(z_in.shape)}")
+        b_mols, w_in = int(z_in.shape[0]), int(z_in.shape[1])
+        if b_mols == 0 or w_in == 0:
+            raise ValueError("Padded batch must have B >= 1 and W >= 1")
+
+        if total_charge is None:
+            q_g = torch.zeros(b_mols, device=self.device, dtype=torch.float32)
+        else:
+            q_t = torch.as_tensor(total_charge, device=self.device, dtype=torch.float32)
+            q_g = q_t.expand(b_mols).contiguous() if q_t.numel() == 1 else q_t.reshape(b_mols).contiguous()
+
+        if spin_multiplicity is None:
+            s_g = torch.ones(b_mols, device=self.device, dtype=torch.float32)
+        else:
+            s_t = torch.as_tensor(spin_multiplicity, device=self.device, dtype=torch.float32)
+            s_g = s_t.expand(b_mols).contiguous() if s_t.numel() == 1 else s_t.reshape(b_mols).contiguous()
+
+        has_padding = bool((z_in <= 0).any())
+        if not has_padding:
+            return (
+                pos_in.reshape(b_mols * w_in, 3).contiguous(),
+                z_in.reshape(b_mols * w_in).contiguous(),
+                q_g,
+                s_g,
+                b_mols,
+                w_in,
+                w_in,
+                False,
+            )
+
+        real_counts = (z_in > 0).sum(dim=1)
+        if bool((real_counts <= 0).any()):
+            raise ValueError("Every molecule in a padded batch must contain at least one real atom (Z > 0)")
+
+        if self.use_ragged_bucket_graphs and self.ragged_atom_buckets and w_in <= max(self.ragged_atom_buckets):
+            n_pad = _pick_atom_bucket(w_in, self.ragged_atom_buckets)
+        else:
+            n_pad = w_in
+
+        z_pad = z_in.clamp_min(0)
+        pos_pad = pos_in
+        if n_pad > w_in:
+            pad_cols = n_pad - w_in
+            z_pad = F.pad(z_pad, (0, pad_cols), value=0)
+            pos_pad = F.pad(pos_pad, (0, 0, 0, pad_cols), value=0.0)
+
+        # Place Z=0 dummy slots at isolated coordinates (>= 20 A apart and >= 1000 A from real atoms)
+        # so zero-padded HIPO coordinates (0, 0, 0) never collide with real atoms near the origin.
+        dummy_coords = torch.zeros((1, n_pad, 3), device=self.device, dtype=torch.float32)
+        dummy_coords[0, :, 0] = 1000.0 + 20.0 * torch.arange(n_pad, device=self.device, dtype=torch.float32)
+        pos_pad = torch.where((z_pad > 0).unsqueeze(-1), pos_pad, dummy_coords.expand(b_mols, n_pad, 3))
+        return (
+            pos_pad.reshape(b_mols * n_pad, 3).contiguous(),
+            z_pad.reshape(b_mols * n_pad).contiguous(),
+            q_g,
+            s_g,
+            b_mols,
+            w_in,
+            n_pad,
+            True,
+        )
+
+    def _padded_subbatch_size(self, b_mols: int, n_pad: int) -> int:
+        max_b_atoms = max(1, int(self.cuda_graph_max_total_atoms) // max(int(n_pad), 1))
+        return max(1, min(int(b_mols), int(self.cuda_graph_max_batch), max_b_atoms))
+
+    def predict_energy_forces_padded_tensors(
+        self,
+        positions_b: torch.Tensor,
+        numbers_b: torch.Tensor,
+        total_charge: torch.Tensor | float | int | None = None,
+        spin_multiplicity: torch.Tensor | float | int | None = None,
+        *,
+        fp64_energy: bool = True,
+        clone_output: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Zero-copy GPU padded `(B, W, 3)` + `(B, W)` (`Z = 0` dummy padding) energy `[B]` & forces `[B, W, 3]`."""
+        pos_g, z_g, q_g, s_g, b_mols, w_in, n_pad, has_pad = self._prepare_padded_gpu_inputs(
+            positions_b, numbers_b, total_charge, spin_multiplicity
+        )
+        if not has_pad:
+            return self.predict_energy_forces_equal_tensors(
+                pos_g,
+                z_g,
+                q_g,
+                s_g,
+                b_mols,
+                w_in,
+                as_tensor=True,
+                fp64_energy=fp64_energy,
+                clone_output=clone_output,
+            )
+
+        sub_b = self._padded_subbatch_size(b_mols, n_pad)
+        e_dtype = torch.float64 if fp64_energy else torch.float32
+        e_out = torch.empty((b_mols,), device=self.device, dtype=e_dtype)
+        f_out = torch.zeros((b_mols, w_in, 3), device=self.device, dtype=torch.float32)
+
+        for m0 in range(0, b_mols, sub_b):
+            m1 = min(m0 + sub_b, b_mols)
+            cur_b = m1 - m0
+            a0, a1 = m0 * n_pad, m1 * n_pad
+            pos_t = pos_g[a0:a1]
+            z_t = z_g[a0:a1]
+            q_t = q_g[m0:m1]
+            s_t = s_g[m0:m1]
+
+            can_graph = (
+                self.use_cuda_graphs
+                and pos_t.is_cuda
+                and cur_b <= self.cuda_graph_max_batch
+                and (cur_b * n_pad) <= self.cuda_graph_max_total_atoms
+            )
+            if can_graph:
+                e_t, f_t = self.predict_energy_forces_equal_tensors(
+                    pos_t,
+                    z_t,
+                    q_t,
+                    s_t,
+                    cur_b,
+                    n_pad,
+                    as_tensor=True,
+                    fp64_energy=fp64_energy,
+                    clone_output=False,
+                )
+            else:
+                _, _, cap_bb = self._estimate_initial_caps(pos_t, cur_b, n_pad, z_t)
+                ef_fn = self._build_ef_static_callable(cur_b, n_pad, cap_bb)
+                pos_req = pos_t.detach().clone().requires_grad_(True)
+                with torch.enable_grad():
+                    e_int, e_tot, f_zbl, ov_out = ef_fn(pos_req, z_t, q_t, s_t)
+                    if int(ov_out[0].item()) != 0:
+                        cap_bb = cur_b * (n_pad * (n_pad - 1) // 2)
+                        ef_fn = self._build_ef_static_callable(cur_b, n_pad, cap_bb)
+                        e_int, e_tot, f_zbl, _ = ef_fn(pos_req, z_t, q_t, s_t)
+                    if (n_pad > 1) and e_int.requires_grad:
+                        g_pos = torch.autograd.grad(e_int.sum(), pos_req, create_graph=False)[0]
+                        f_t = (-g_pos.detach() + f_zbl).reshape(cur_b, n_pad, 3)
+                    else:
+                        f_t = torch.zeros((cur_b, n_pad, 3), device=self.device, dtype=torch.float32)
+                e_t = e_tot if fp64_energy else e_tot.float()
+
+            e_out[m0:m1] = e_t
+            valid_w = (z_t.reshape(cur_b, n_pad)[:, :w_in] > 0).unsqueeze(-1)
+            f_out[m0:m1] = torch.where(valid_w, f_t[:, :w_in], f_out[m0:m1])
+
+        return e_out, f_out
+
+    def predict_energy_forces_hessian_padded_tensors(
+        self,
+        positions_b: torch.Tensor,
+        numbers_b: torch.Tensor,
+        total_charge: torch.Tensor | float | int | None = None,
+        spin_multiplicity: torch.Tensor | float | int | None = None,
+        *,
+        project_rigid: bool | None = None,
+        fp64_energy: bool = True,
+        clone_output: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Zero-copy single-backbone-pass padded `(E [B], F [B, W, 3], H [B, 3W, 3W])` (`Z = 0` dummy padding)."""
+        do_proj = self.project_rigid if project_rigid is None else bool(project_rigid)
+        if do_proj and self.rigid_table is None:
+            raise ValueError("project_rigid=True requires rigid_table (96 positive variances, e.g. ckpt['table'])")
+
+        pos_g, z_g, q_g, s_g, b_mols, w_in, n_pad, has_pad = self._prepare_padded_gpu_inputs(
+            positions_b, numbers_b, total_charge, spin_multiplicity
+        )
+        if not has_pad:
+            return self.predict_energy_forces_hessian_equal_tensors(
+                pos_g,
+                z_g,
+                q_g,
+                s_g,
+                b_mols,
+                w_in,
+                as_tensor=True,
+                project_rigid=do_proj,
+                fp64_energy=fp64_energy,
+                clone_output=clone_output,
+            )
+
+        sub_b = self._padded_subbatch_size(b_mols, n_pad)
+        d_w = 3 * w_in
+        e_dtype = torch.float64 if fp64_energy else torch.float32
+        e_out = torch.empty((b_mols,), device=self.device, dtype=e_dtype)
+        f_out = torch.zeros((b_mols, w_in, 3), device=self.device, dtype=torch.float32)
+        h_out: torch.Tensor | None = None
+
+        for m0 in range(0, b_mols, sub_b):
+            m1 = min(m0 + sub_b, b_mols)
+            cur_b = m1 - m0
+            a0, a1 = m0 * n_pad, m1 * n_pad
+            pos_t = pos_g[a0:a1]
+            z_t = z_g[a0:a1]
+            q_t = q_g[m0:m1]
+            s_t = s_g[m0:m1]
+
+            can_graph = (
+                self.use_cuda_graphs
+                and pos_t.is_cuda
+                and cur_b <= self.cuda_graph_max_batch
+                and (cur_b * n_pad) <= self.cuda_graph_max_total_atoms
+            )
+            if can_graph:
+                e_t, f_t, h_t = self.predict_energy_forces_hessian_equal_tensors(
+                    pos_t,
+                    z_t,
+                    q_t,
+                    s_t,
+                    cur_b,
+                    n_pad,
+                    as_tensor=True,
+                    project_rigid=do_proj,
+                    fp64_energy=fp64_energy,
+                    clone_output=False,
+                )
+            else:
+                caps = self._estimate_initial_caps(pos_t, cur_b, n_pad, z_t)
+                ef_stage, head_stage = self._build_efh_static_callables(cur_b, n_pad, caps, do_proj)
+                pos_req = pos_t.detach().clone().requires_grad_(True)
+                with torch.enable_grad():
+                    res = ef_stage(pos_req, z_t, q_t, s_t)
+                    e_int, e_tot, f_zbl, ov_ef = res[0], res[1], res[2], res[-1]
+                    if int(ov_ef[0].item()) != 0:
+                        p_full = cur_b * (n_pad * (n_pad - 1) // 2)
+                        caps = (p_full, p_full, p_full)
+                        ef_stage, head_stage = self._build_efh_static_callables(cur_b, n_pad, caps, do_proj)
+                        res = ef_stage(pos_req, z_t, q_t, s_t)
+                        e_int, e_tot, f_zbl = res[0], res[1], res[2]
+                    if (n_pad > 1) and e_int.requires_grad:
+                        g_pos = torch.autograd.grad(e_int.sum(), pos_req, create_graph=False)[0]
+                        f_t = (-g_pos.detach() + f_zbl).reshape(cur_b, n_pad, 3)
+                    else:
+                        f_t = torch.zeros((cur_b, n_pad, 3), device=self.device, dtype=torch.float32)
+                with torch.no_grad():
+                    h_t, ov_h = head_stage(pos_req.detach(), z_t, q_t, s_t, f_t, *res[3:])
+                    if int(ov_h[0].item()) != 0:
+                        p_full = cur_b * (n_pad * (n_pad - 1) // 2)
+                        _, head_stage = self._build_efh_static_callables(
+                            cur_b, n_pad, (p_full, p_full, p_full), do_proj
+                        )
+                        h_t, _ = head_stage(pos_req.detach(), z_t, q_t, s_t, f_t, *res[3:])
+                e_t = e_tot if fp64_energy else e_tot.float()
+
+            if h_out is None:
+                h_out = torch.zeros((b_mols, d_w, d_w), device=self.device, dtype=h_t.dtype)
+            e_out[m0:m1] = e_t
+            atom_m = z_t.reshape(cur_b, n_pad)[:, :w_in] > 0
+            f_out[m0:m1] = torch.where(atom_m.unsqueeze(-1), f_t[:, :w_in], f_out[m0:m1])
+            dof_m = atom_m.repeat_interleave(3, dim=1)
+            dof_2d = dof_m[:, :, None] & dof_m[:, None, :]
+            h_out[m0:m1] = torch.where(dof_2d, h_t[:, :d_w, :d_w], h_out[m0:m1])
+
+        assert h_out is not None
+        return e_out, f_out, h_out
+
+    @torch.no_grad()
+    def predict_padded_tensors(
+        self,
+        positions_b: torch.Tensor,
+        numbers_b: torch.Tensor,
+        total_charge: torch.Tensor | float | int | None = None,
+        spin_multiplicity: torch.Tensor | float | int | None = None,
+        *,
+        project_rigid: bool | None = None,
+        clone_output: bool = False,
+    ) -> torch.Tensor:
+        """Zero-copy GPU padded `(B, W, 3)` + `(B, W)` (`Z = 0` dummy padding) dense Hessians `[B, 3W, 3W]`."""
+        do_proj = self.project_rigid if project_rigid is None else bool(project_rigid)
+        if do_proj:
+            with torch.enable_grad():
+                _, _, h_proj = self.predict_energy_forces_hessian_padded_tensors(
+                    positions_b,
+                    numbers_b,
+                    total_charge,
+                    spin_multiplicity,
+                    project_rigid=True,
+                    clone_output=clone_output,
+                )
+            return h_proj
+
+        pos_g, z_g, q_g, s_g, b_mols, w_in, n_pad, has_pad = self._prepare_padded_gpu_inputs(
+            positions_b, numbers_b, total_charge, spin_multiplicity
+        )
+        if not has_pad:
+            return self.predict_equal_tensors(
+                pos_g,
+                z_g,
+                q_g,
+                s_g,
+                b_mols,
+                w_in,
+                as_tensor=True,
+                clone_output=clone_output,
+                project_rigid=False,
+            )
+
+        sub_b = self._padded_subbatch_size(b_mols, n_pad)
+        d_w = 3 * w_in
+        h_out: torch.Tensor | None = None
+
+        for m0 in range(0, b_mols, sub_b):
+            m1 = min(m0 + sub_b, b_mols)
+            cur_b = m1 - m0
+            a0, a1 = m0 * n_pad, m1 * n_pad
+            pos_t = pos_g[a0:a1]
+            z_t = z_g[a0:a1]
+            q_t = q_g[m0:m1]
+            s_t = s_g[m0:m1]
+
+            can_graph = (
+                self.use_cuda_graphs
+                and pos_t.is_cuda
+                and cur_b <= self.cuda_graph_max_batch
+                and (cur_b * n_pad) <= self.cuda_graph_max_total_atoms
+            )
+            if can_graph:
+                h_t = self.predict_equal_tensors(
+                    pos_t, z_t, q_t, s_t, cur_b, n_pad, as_tensor=True, clone_output=False
+                )
+            else:
+                caps = self._estimate_initial_caps(pos_t, cur_b, n_pad, z_t)
+                c_fn = self._build_static_callable(cur_b, n_pad, caps)
+                h_t, ov_h = c_fn(pos_t, z_t, q_t, s_t)
+                if int(ov_h[0].item()) != 0:
+                    p_full = cur_b * (n_pad * (n_pad - 1) // 2)
+                    c_fn = self._build_static_callable(cur_b, n_pad, (p_full, p_full, p_full))
+                    h_t, _ = c_fn(pos_t, z_t, q_t, s_t)
+
+            if h_out is None:
+                h_out = torch.zeros((b_mols, d_w, d_w), device=self.device, dtype=h_t.dtype)
+            atom_m = z_t.reshape(cur_b, n_pad)[:, :w_in] > 0
+            dof_m = atom_m.repeat_interleave(3, dim=1)
+            dof_2d = dof_m[:, :, None] & dof_m[:, None, :]
+            h_out[m0:m1] = torch.where(dof_2d, h_t[:, :d_w, :d_w], h_out[m0:m1])
+
+        assert h_out is not None
+        return h_out
 
     def predict_energy_forces(
         self,

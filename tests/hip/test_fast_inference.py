@@ -20,7 +20,12 @@ except ImportError:
     )
 
 from hip_orb.cartesian_tensor_head import CartesianTensorHIPOrb
-from hip_orb.chunked_hvp import predict_cartesian_hvp
+from hip_orb.chunked_hvp import (
+    build_molecular_graph_tensors,
+    evaluate_large_energy_forces,
+    predict_cartesian_hvp,
+    prepare_cartesian_hvp,
+)
 from hip_orb.fast_inference import (
     FastHIPOrbPredictor,
     _select_gemm_tile_config,
@@ -32,7 +37,12 @@ from hip_orb.fast_inference import (
     get_gpu_arch,
     supports_native_fp8,
 )
-from hip_orb.pme_hvp import pme_coulomb_and_cf_hvp, pme_electrostatics
+from hip_orb.pme_hvp import (
+    apply_prepared_pme_hvp,
+    pme_coulomb_and_cf_hvp,
+    pme_electrostatics,
+    prepare_pme_state,
+)
 from hip_orb.graphs import canonical_message_graph, refresh_message_vectors
 from hip_orb.metrics import rotate_hessians
 from hip_orb.rigid_projection import RigidProjection
@@ -849,6 +859,151 @@ def test_cuda_graph_capture_and_overflow_recapture():
         else:
             os.environ["HIP_ORB_FORCE_ARCH"] = prev_arch
 
+
+def test_padded_gpu_tensors_prepared_pme_and_large_ef() -> None:
+    """Verify zero-copy padded `(B, W, 3)` GPU API (with `(0,0,0)` dummy slots & sub-batching),
+    1-FFT `prepare_pme_state`/`apply_prepared_pme_hvp`, $O(N \\log N)$ `evaluate_large_energy_forces`,
+    and `prepare_cartesian_hvp` (`PreparedCartesianHVP`).
+    """
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    model = _build_tiny_v2_model(device=dev)
+    mols = _sample_molecules()
+    table = torch.full((96,), 0.01, dtype=torch.float64)
+
+    # 1. Zero-copy padded GPU batch with (0, 0, 0) in Z=0 dummy slots AND real atom 0 at (0, 0, 0),
+    #    plus B=5 > cuda_graph_max_batch=2 to force padded sub-batching [2, 2, 1]!
+    m5 = mols[0][:5].copy()
+    m5.positions[0] = np.array([0.0, 0.0, 0.0])  # Real atom right at origin!
+    m6 = mols[1][:6].copy()
+    m8 = mols[0].copy()
+    m5.info["charge"], m5.info["spin"] = 0, 1
+    m6.info["charge"], m6.info["spin"] = -1, 2
+    m8.info["charge"], m8.info["spin"] = 1, 1
+    ragged5 = [m5, m8, m6, m8, m5]
+    sizes = [len(a) for a in ragged5]
+    w_max = max(sizes)
+
+    model.disable_fast_inference()
+    model.rigid_table = table
+    e_ref_list, f_ref_list, h_raw_ref, h_proj_ref = [], [], [], []
+    for a in ragged5:
+        h_r = model.predict_hessians([a], as_tensor=True)[0]
+        e_r, f_r, hp_r = model.predict_energy_forces_hessian([a], as_tensor=False, project_rigid=True)
+        e_ref_list.append(e_r[0])
+        f_ref_list.append(f_r[0])
+        h_raw_ref.append(h_r)
+        h_proj_ref.append(hp_r[0])
+    e_ref = torch.stack(e_ref_list, dim=0)
+
+    # Pack into (B=5, W=8, 3) with (0, 0, 0) in all padded dummy slots (matching HIPO Batch!)
+    pos_pad = torch.zeros((len(ragged5), w_max, 3), device=dev, dtype=torch.float64)
+    z_pad = torch.zeros((len(ragged5), w_max), device=dev, dtype=torch.long)
+    q_pad = torch.zeros((len(ragged5),), device=dev, dtype=torch.long)
+    s_pad = torch.ones((len(ragged5),), device=dev, dtype=torch.long)
+    for i, a in enumerate(ragged5):
+        n_i = len(a)
+        pos_pad[i, :n_i] = torch.as_tensor(a.positions, device=dev, dtype=torch.float64)
+        z_pad[i, :n_i] = torch.as_tensor(a.numbers, device=dev, dtype=torch.long)
+        q_pad[i] = int(a.info["charge"])
+        s_pad[i] = int(a.info["spin"])
+
+    model.enable_fast_inference(
+        backbone_dtype="fp32",
+        head_dtype="fp32",
+        use_compile=False,
+        use_cuda_graphs=torch.cuda.is_available(),
+        use_ragged_bucket_graphs=True,
+        cuda_graph_max_batch=2,  # Forces 3 tiles: [0:2], [2:4], [4:5]
+        rigid_table=table,
+        project_rigid=False,
+    )
+    h_pad_raw = model.predict_padded_tensors(pos_pad, z_pad, q_pad, s_pad, project_rigid=False)
+    e_pad_ef, f_pad_ef = model.predict_energy_forces_padded_tensors(pos_pad, z_pad, q_pad, s_pad)
+    e_pad_efh, f_pad_efh, h_pad_proj = model.predict_energy_forces_hessian_padded_tensors(
+        pos_pad, z_pad, q_pad, s_pad, project_rigid=True
+    )
+
+    torch.testing.assert_close(e_pad_ef, e_ref, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(e_pad_efh, e_ref, atol=2e-5, rtol=2e-5)
+    for i, n_i in enumerate(sizes):
+        d_i = 3 * n_i
+        torch.testing.assert_close(f_pad_ef[i, :n_i], f_ref_list[i], atol=3e-5, rtol=3e-5)
+        torch.testing.assert_close(f_pad_efh[i, :n_i], f_ref_list[i], atol=3e-5, rtol=3e-5)
+        assert float((h_pad_raw[i, :d_i, :d_i] - h_raw_ref[i]).norm() / h_raw_ref[i].norm()) < 2.5e-5
+        assert float((h_pad_proj[i, :d_i, :d_i].double() - h_proj_ref[i].double()).norm() / h_proj_ref[i].double().norm()) < 2.5e-5
+        if n_i < w_max:
+            assert float(f_pad_ef[i, n_i:].abs().max().item()) == 0.0
+            assert float(f_pad_efh[i, n_i:].abs().max().item()) == 0.0
+            assert float(h_pad_raw[i, d_i:, :].abs().max().item()) == 0.0
+            assert float(h_pad_proj[i, :, d_i:].abs().max().item()) == 0.0
+
+    # 2. Exact algebraic parity of 1-FFT `prepare_pme_state` + `apply_prepared_pme_hvp` vs 2-FFT `pme_coulomb_and_cf_hvp`
+    gen = torch.Generator().manual_seed(2026)
+    pos_pme = (torch.rand((12, 3), generator=gen, dtype=torch.float64) * 9.0).to(dev)
+    q_pme = torch.randn(12, generator=gen, dtype=torch.float64).to(dev)
+    q_pme = q_pme - q_pme.mean()
+    v_pme = torch.randn((5, 12, 3), generator=gen, dtype=torch.float64).to(dev)
+    dq_pme = torch.randn((5, 12), generator=gen, dtype=torch.float64).to(dev)
+    dq_pme = dq_pme - dq_pme.mean(dim=1, keepdim=True)
+
+    state_pme = prepare_pme_state(pos_pme, q_pme, 14.3996, sigma=None, include_fixed_coulomb=True)
+    hv_ref0, dp_ref0 = pme_coulomb_and_cf_hvp(
+        pos_pme, q_pme, v_pme[0], 14.3996, sigma=None, dq64=dq_pme[0], include_fixed_coulomb=True
+    )
+    hv_pr0, dp_pr0 = apply_prepared_pme_hvp(state_pme, v_pme[0], dq_pme[0])
+    torch.testing.assert_close(hv_pr0, hv_ref0, atol=1e-11, rtol=1e-11)
+    torch.testing.assert_close(dp_pr0, dp_ref0, atol=1e-11, rtol=1e-11)
+
+    hv_prm, dp_prm = apply_prepared_pme_hvp(state_pme, v_pme, dq_pme, fft_batch_size=2)
+    for ki in range(5):
+        hvk, dpk = pme_coulomb_and_cf_hvp(
+            pos_pme, q_pme, v_pme[ki], 14.3996, sigma=None, dq64=dq_pme[ki], include_fixed_coulomb=True
+        )
+        torch.testing.assert_close(hv_prm[ki], hvk, atol=1e-11, rtol=1e-11)
+        torch.testing.assert_close(dp_prm[ki], dpk, atol=1e-11, rtol=1e-11)
+
+    # 3. $O(N \log N)$ `evaluate_large_energy_forces` parity vs `predict_energy_forces` (direct & PME)
+    pos_m8 = torch.as_tensor(m8.positions, device=dev, dtype=torch.float32)
+    z_m8 = torch.as_tensor(m8.numbers, device=dev, dtype=torch.long)
+    g_t = build_molecular_graph_tensors(pos_m8, z_m8, charge=1.0, spin=1.0, device=dev)
+    assert int(g_t.n_node[0].item()) == len(m8)
+
+    e_dense_m8, f_dense_m8 = model.predict_energy_forces([m8], as_tensor=True)
+    e_lg_dir, f_lg_dir = evaluate_large_energy_forces(
+        model, pos_m8, z_m8, charge=1.0, spin=1.0, pme_threshold=1000
+    )
+    e_lg_pme, f_lg_pme = evaluate_large_energy_forces(
+        model, pos_m8, z_m8, charge=1.0, spin=1.0, pme_threshold=4
+    )
+    torch.testing.assert_close(e_lg_dir.reshape(1), e_dense_m8, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(f_lg_dir.float(), f_dense_m8[0], atol=3e-5, rtol=3e-5)
+    torch.testing.assert_close(e_lg_pme.reshape(1), e_dense_m8, atol=2e-3, rtol=1e-4)
+    assert float((f_lg_pme.float() - f_dense_m8[0]).norm() / f_dense_m8[0].norm().clamp_min(1e-8)) < 1e-3
+
+    # 4. `prepare_cartesian_hvp` (`PreparedCartesianHVP`) parity vs `predict_cartesian_hvp` & dense `H @ V`
+    h_dense_m8 = model.predict_hessians([m8], as_tensor=True)[0].double()
+    v_test = torch.randn((4, len(m8), 3), generator=gen, dtype=torch.float64).to(dev)
+    hv_exact = (h_dense_m8 @ v_test.reshape(4, -1).T).T.reshape(4, len(m8), 3)
+
+    prep_dir = prepare_cartesian_hvp(
+        model, pos_m8, z_m8, charge=1.0, spin=1.0, chunk_pairs=5, pme_threshold=1000
+    )
+    hv_prep_0 = prep_dir(v_test[0])
+    hv_prep_m = prep_dir(v_test)
+    assert float((hv_prep_0 - hv_exact[0]).norm() / hv_exact[0].norm()) < 3e-5
+    assert float((hv_prep_m - hv_exact).norm() / hv_exact.norm()) < 3e-5
+
+    prep_pme = prepare_cartesian_hvp(
+        model, pos_m8, z_m8, charge=1.0, spin=1.0, chunk_pairs=5, pme_threshold=4
+    )
+    hv_unprep_pme = predict_cartesian_hvp(
+        model, g_t, v_test, chunk_pairs=5, pme_threshold=4
+    )
+    hv_prep_pme = prep_pme(v_test)
+    # Must match un-cached PME HVP to FP32 block-storage precision (< 1e-6)!
+    assert float((hv_prep_pme - hv_unprep_pme).norm() / hv_unprep_pme.norm()) < 2e-6
+    assert float((hv_prep_pme - hv_exact).norm() / hv_exact.norm()) < 1e-3
+
     # 7. CUDA Graph capture & replay of standalone `(E, F)` and single-pass `(E, F, H + RigidProjection)`!
     table = torch.linspace(0.8, 3.2, 96, dtype=torch.float64)
     model.disable_fast_inference()
@@ -1133,6 +1288,151 @@ def test_ragged_buckets_streamed_subbatching_fp8_fallback_and_fused_hvp():
             os.environ["HIP_ORB_FORCE_ARCH"] = prev_arch
 
 
+def test_padded_gpu_tensors_prepared_pme_and_large_ef() -> None:
+    """Verify zero-copy padded `(B, W, 3)` GPU API (with `(0,0,0)` dummy slots & sub-batching),
+    1-FFT `prepare_pme_state`/`apply_prepared_pme_hvp`, $O(N \\log N)$ `evaluate_large_energy_forces`,
+    and `prepare_cartesian_hvp` (`PreparedCartesianHVP`).
+    """
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    model = _build_tiny_v2_model(device=dev)
+    mols = _sample_molecules()
+    table = torch.full((96,), 0.01, dtype=torch.float64)
+
+    # 1. Zero-copy padded GPU batch with (0, 0, 0) in Z=0 dummy slots AND real atom 0 at (0, 0, 0),
+    #    plus B=5 > cuda_graph_max_batch=2 to force padded sub-batching [2, 2, 1]!
+    m5 = mols[0][:5].copy()
+    m5.positions[0] = np.array([0.0, 0.0, 0.0])  # Real atom right at origin!
+    m6 = mols[1][:6].copy()
+    m8 = mols[0].copy()
+    m5.info["charge"], m5.info["spin"] = 0, 1
+    m6.info["charge"], m6.info["spin"] = -1, 2
+    m8.info["charge"], m8.info["spin"] = 1, 1
+    ragged5 = [m5, m8, m6, m8, m5]
+    sizes = [len(a) for a in ragged5]
+    w_max = max(sizes)
+
+    model.disable_fast_inference()
+    model.rigid_table = table
+    e_ref_list, f_ref_list, h_raw_ref, h_proj_ref = [], [], [], []
+    for a in ragged5:
+        h_r = model.predict_hessians([a], as_tensor=True)[0]
+        e_r, f_r, hp_r = model.predict_energy_forces_hessian([a], as_tensor=False, project_rigid=True)
+        e_ref_list.append(e_r[0])
+        f_ref_list.append(f_r[0])
+        h_raw_ref.append(h_r)
+        h_proj_ref.append(hp_r[0])
+    e_ref = torch.stack(e_ref_list, dim=0)
+
+    # Pack into (B=5, W=8, 3) with (0, 0, 0) in all padded dummy slots (matching HIPO Batch!)
+    pos_pad = torch.zeros((len(ragged5), w_max, 3), device=dev, dtype=torch.float64)
+    z_pad = torch.zeros((len(ragged5), w_max), device=dev, dtype=torch.long)
+    q_pad = torch.zeros((len(ragged5),), device=dev, dtype=torch.long)
+    s_pad = torch.ones((len(ragged5),), device=dev, dtype=torch.long)
+    for i, a in enumerate(ragged5):
+        n_i = len(a)
+        pos_pad[i, :n_i] = torch.as_tensor(a.positions, device=dev, dtype=torch.float64)
+        z_pad[i, :n_i] = torch.as_tensor(a.numbers, device=dev, dtype=torch.long)
+        q_pad[i] = int(a.info["charge"])
+        s_pad[i] = int(a.info["spin"])
+
+    model.enable_fast_inference(
+        backbone_dtype="fp32",
+        head_dtype="fp32",
+        use_compile=False,
+        use_cuda_graphs=torch.cuda.is_available(),
+        use_ragged_bucket_graphs=True,
+        cuda_graph_max_batch=2,  # Forces 3 tiles: [0:2], [2:4], [4:5]
+        rigid_table=table,
+        project_rigid=False,
+    )
+    h_pad_raw = model.predict_padded_tensors(pos_pad, z_pad, q_pad, s_pad, project_rigid=False)
+    e_pad_ef, f_pad_ef = model.predict_energy_forces_padded_tensors(pos_pad, z_pad, q_pad, s_pad)
+    e_pad_efh, f_pad_efh, h_pad_proj = model.predict_energy_forces_hessian_padded_tensors(
+        pos_pad, z_pad, q_pad, s_pad, project_rigid=True
+    )
+
+    torch.testing.assert_close(e_pad_ef, e_ref, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(e_pad_efh, e_ref, atol=2e-5, rtol=2e-5)
+    for i, n_i in enumerate(sizes):
+        d_i = 3 * n_i
+        torch.testing.assert_close(f_pad_ef[i, :n_i], f_ref_list[i], atol=3e-5, rtol=3e-5)
+        torch.testing.assert_close(f_pad_efh[i, :n_i], f_ref_list[i], atol=3e-5, rtol=3e-5)
+        assert float((h_pad_raw[i, :d_i, :d_i] - h_raw_ref[i]).norm() / h_raw_ref[i].norm()) < 2.5e-5
+        assert float((h_pad_proj[i, :d_i, :d_i].double() - h_proj_ref[i].double()).norm() / h_proj_ref[i].double().norm()) < 2.5e-5
+        if n_i < w_max:
+            assert float(f_pad_ef[i, n_i:].abs().max().item()) == 0.0
+            assert float(f_pad_efh[i, n_i:].abs().max().item()) == 0.0
+            assert float(h_pad_raw[i, d_i:, :].abs().max().item()) == 0.0
+            assert float(h_pad_proj[i, :, d_i:].abs().max().item()) == 0.0
+
+    # 2. Exact algebraic parity of 1-FFT `prepare_pme_state` + `apply_prepared_pme_hvp` vs 2-FFT `pme_coulomb_and_cf_hvp`
+    gen = torch.Generator().manual_seed(2026)
+    pos_pme = (torch.rand((12, 3), generator=gen, dtype=torch.float64) * 9.0).to(dev)
+    q_pme = torch.randn(12, generator=gen, dtype=torch.float64).to(dev)
+    q_pme = q_pme - q_pme.mean()
+    v_pme = torch.randn((5, 12, 3), generator=gen, dtype=torch.float64).to(dev)
+    dq_pme = torch.randn((5, 12), generator=gen, dtype=torch.float64).to(dev)
+    dq_pme = dq_pme - dq_pme.mean(dim=1, keepdim=True)
+
+    state_pme = prepare_pme_state(pos_pme, q_pme, 14.3996, sigma=None, include_fixed_coulomb=True)
+    hv_ref0, dp_ref0 = pme_coulomb_and_cf_hvp(
+        pos_pme, q_pme, v_pme[0], 14.3996, sigma=None, dq64=dq_pme[0], include_fixed_coulomb=True
+    )
+    hv_pr0, dp_pr0 = apply_prepared_pme_hvp(state_pme, v_pme[0], dq_pme[0])
+    torch.testing.assert_close(hv_pr0, hv_ref0, atol=1e-11, rtol=1e-11)
+    torch.testing.assert_close(dp_pr0, dp_ref0, atol=1e-11, rtol=1e-11)
+
+    hv_prm, dp_prm = apply_prepared_pme_hvp(state_pme, v_pme, dq_pme, fft_batch_size=2)
+    for ki in range(5):
+        hvk, dpk = pme_coulomb_and_cf_hvp(
+            pos_pme, q_pme, v_pme[ki], 14.3996, sigma=None, dq64=dq_pme[ki], include_fixed_coulomb=True
+        )
+        torch.testing.assert_close(hv_prm[ki], hvk, atol=1e-11, rtol=1e-11)
+        torch.testing.assert_close(dp_prm[ki], dpk, atol=1e-11, rtol=1e-11)
+
+    # 3. $O(N \log N)$ `evaluate_large_energy_forces` parity vs `predict_energy_forces` (direct & PME)
+    pos_m8 = torch.as_tensor(m8.positions, device=dev, dtype=torch.float32)
+    z_m8 = torch.as_tensor(m8.numbers, device=dev, dtype=torch.long)
+    g_t = build_molecular_graph_tensors(pos_m8, z_m8, charge=1.0, spin=1.0, device=dev)
+    assert int(g_t.n_node[0].item()) == len(m8)
+
+    e_dense_m8, f_dense_m8 = model.predict_energy_forces([m8], as_tensor=True)
+    e_lg_dir, f_lg_dir = evaluate_large_energy_forces(
+        model, pos_m8, z_m8, charge=1.0, spin=1.0, pme_threshold=1000
+    )
+    e_lg_pme, f_lg_pme = evaluate_large_energy_forces(
+        model, pos_m8, z_m8, charge=1.0, spin=1.0, pme_threshold=4
+    )
+    torch.testing.assert_close(e_lg_dir.reshape(1), e_dense_m8, atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(f_lg_dir.float(), f_dense_m8[0], atol=3e-5, rtol=3e-5)
+    torch.testing.assert_close(e_lg_pme.reshape(1), e_dense_m8, atol=2e-3, rtol=1e-4)
+    assert float((f_lg_pme.float() - f_dense_m8[0]).norm() / f_dense_m8[0].norm().clamp_min(1e-8)) < 1e-3
+
+    # 4. `prepare_cartesian_hvp` (`PreparedCartesianHVP`) parity vs `predict_cartesian_hvp` & dense `H @ V`
+    h_dense_m8 = model.predict_hessians([m8], as_tensor=True)[0].double()
+    v_test = torch.randn((4, len(m8), 3), generator=gen, dtype=torch.float64).to(dev)
+    hv_exact = (h_dense_m8 @ v_test.reshape(4, -1).T).T.reshape(4, len(m8), 3)
+
+    prep_dir = prepare_cartesian_hvp(
+        model, pos_m8, z_m8, charge=1.0, spin=1.0, chunk_pairs=5, pme_threshold=1000
+    )
+    hv_prep_0 = prep_dir(v_test[0])
+    hv_prep_m = prep_dir(v_test)
+    assert float((hv_prep_0 - hv_exact[0]).norm() / hv_exact[0].norm()) < 3e-5
+    assert float((hv_prep_m - hv_exact).norm() / hv_exact.norm()) < 3e-5
+
+    prep_pme = prepare_cartesian_hvp(
+        model, pos_m8, z_m8, charge=1.0, spin=1.0, chunk_pairs=5, pme_threshold=4
+    )
+    hv_unprep_pme = predict_cartesian_hvp(
+        model, g_t, v_test, chunk_pairs=5, pme_threshold=4
+    )
+    hv_prep_pme = prep_pme(v_test)
+    # Must match un-cached PME HVP to FP32 block-storage precision (< 1e-6)!
+    assert float((hv_prep_pme - hv_unprep_pme).norm() / hv_unprep_pme.norm()) < 2e-6
+    assert float((hv_prep_pme - hv_exact).norm() / hv_exact.norm()) < 1e-3
+
+
 def main() -> None:
     """Standalone test runner for minimal evaluation containers without `pytest` installed."""
     has_local_prod_ckpts = (
@@ -1161,6 +1461,11 @@ def main() -> None:
         (
             "test_ragged_buckets_streamed_subbatching_fp8_fallback_and_fused_hvp",
             test_ragged_buckets_streamed_subbatching_fp8_fallback_and_fused_hvp,
+            True,
+        ),
+        (
+            "test_padded_gpu_tensors_prepared_pme_and_large_ef",
+            test_padded_gpu_tensors_prepared_pme_and_large_ef,
             True,
         ),
         (

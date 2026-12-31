@@ -6,6 +6,7 @@ electrostatics, fixed-charge Coulomb HVPs, and polarizable charge-flux HVPs up t
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 
 import torch
@@ -613,23 +614,33 @@ def pme_electrostatics(
     charges: torch.Tensor,
     constant: float,
     *,
+    sigma: float | None = None,
     alpha: float = 0.36,
     sr_cutoff: float = 10.0,
     base_h: float = 0.90,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute isolated-BC centered potential phi_c and electric field E_i in O(N log N) time & O(N) memory."""
+    return_raw_phi: bool = False,
+):
+    """Compute isolated-BC centered potential phi_c and electric field E_i in O(N log N) time & O(N) memory.
+
+    When `return_raw_phi=True`, returns `(phi_c, efield, phi_raw_f64)` so conservative Coulomb energy
+    `E_Coul = 0.5 * sum_i q_i * phi_raw_f64[i]` and chain-rule forces are exact in O(N log N).
+    """
     n = int(positions.shape[0])
     device = positions.device
     orig_dtype = positions.dtype
     if n <= 1:
-        return torch.zeros(n, device=device, dtype=orig_dtype), torch.zeros((n, 3), device=device, dtype=orig_dtype)
+        z_phi = torch.zeros(n, device=device, dtype=orig_dtype)
+        z_ef = torch.zeros((n, 3), device=device, dtype=orig_dtype)
+        if return_raw_phi:
+            return z_phi, z_ef, torch.zeros(n, device=device, dtype=torch.float64)
+        return z_phi, z_ef
 
     pos64 = positions.detach().to(torch.float64)
     q64 = charges.detach().reshape(-1).to(torch.float64)
     k = float(constant)
 
-    origin, h, alpha_eff, _, eff_sr_cut, grid_shape = _setup_pme_grid(
-        pos64, sigma=None, alpha=alpha, sr_cutoff=sr_cutoff, base_h=base_h
+    origin, h, alpha_eff, a_sigma, eff_sr_cut, grid_shape = _setup_pme_grid(
+        pos64, sigma=sigma, alpha=alpha, sr_cutoff=sr_cutoff, base_h=base_h
     )
     s = (pos64 - origin) / h
     m0, w0, w1, _ = _bspline6_weights_and_derivs(s, h)
@@ -643,7 +654,7 @@ def pme_electrostatics(
     # Subtract smooth self-potential k * (2 * alpha_eff / sqrt(pi)) * q_i (self-field is 0 by symmetry)
     phi = phi - (k * (2.0 * alpha_eff / math.sqrt(math.pi))) * q64
 
-    # Add exact short-range real-space erfc(alpha_eff * r) / r within eff_sr_cut via O(N) cell list
+    # Add exact short-range real-space residual within eff_sr_cut via O(N) cell list
     if eff_sr_cut > 0.0:
         si, sj = cell_list_radius_pairs(pos64, eff_sr_cut)
         if si.numel() > 0:
@@ -653,13 +664,22 @@ def pme_electrostatics(
             dvec = pos64[ii] - pos64[jj]
             r = dvec.norm(dim=-1).clamp_min(1e-8)
             ar = alpha_eff * r
-            erfc_ar = torch.erfc(ar)
             inv_r = 1.0 / r
-            g_sr = k * erfc_ar * inv_r
-            # -d/dr (erfc(alpha r)/r) / r = (erfc(alpha r)/r + (2 alpha / sqrt(pi)) exp(-alpha^2 r^2)) / r^2
-            f_sr_over_r = k * (
-                erfc_ar * inv_r + (2.0 * alpha_eff / math.sqrt(math.pi)) * torch.exp(-(ar * ar))
-            ) * (inv_r * inv_r)
+            if a_sigma is None:
+                erfc_ar = torch.erfc(ar)
+                g_sr = k * erfc_ar * inv_r
+                f_sr_over_r = k * (
+                    erfc_ar * inv_r + (2.0 * alpha_eff / math.sqrt(math.pi)) * torch.exp(-(ar * ar))
+                ) * (inv_r * inv_r)
+            else:
+                sr_sig = a_sigma * r
+                diff_erf = torch.erf(sr_sig) - torch.erf(ar)
+                diff_der = (
+                    (2.0 * a_sigma / math.sqrt(math.pi)) * torch.exp(-(sr_sig * sr_sig))
+                    - (2.0 * alpha_eff / math.sqrt(math.pi)) * torch.exp(-(ar * ar))
+                )
+                g_sr = k * diff_erf * inv_r
+                f_sr_over_r = k * (diff_erf * inv_r - diff_der) * (inv_r * inv_r)
 
             qi = q64[ii]
             qj = q64[jj]
@@ -669,6 +689,8 @@ def pme_electrostatics(
             efield.index_add_(0, jj, -(qi * f_sr_over_r)[:, None] * dvec)
 
     phi_c = phi - phi.mean()
+    if return_raw_phi:
+        return phi_c.to(orig_dtype), efield.to(orig_dtype), phi
     return phi_c.to(orig_dtype), efield.to(orig_dtype)
 
 
@@ -872,3 +894,419 @@ def pme_coulomb_and_cf_hvp(
                 hv_pos.index_add_(0, jj, -msg)
 
     return hv_pos, delta_phi
+
+
+@dataclass
+class PreparedPMEState:
+    """Precomputed geometry-fixed isolated-BC Order-6 B-spline PME operator state.
+
+    Caches the deconvolved rFFT Green's function `g_hat`, B-spline weights `(m0, w0, w1)`,
+    unperturbed smooth potential derivatives `(efield0_lr, hess0_diag_lr)` (eliminating FFT Pair 1
+    on every subsequent HVP!), and the `< sr_cut` short-range real-space pair tables so each
+    iterative Krylov / Lanczos / Davidson / SLQ matvec needs only **1 FFT pair** per probe.
+    """
+
+    n_atoms: int
+    device: torch.device
+    constant: float
+    include_fixed_coulomb: bool
+    alpha_eff: float
+    a_sigma: float | None
+    g0_self: float
+    grid_shape: tuple[int, int, int]
+    pos64: torch.Tensor
+    q64: torch.Tensor
+    m0: torch.Tensor
+    w0: torch.Tensor
+    w1: torch.Tensor
+    g_hat: torch.Tensor
+    efield0_lr: torch.Tensor
+    hess0_diag_lr: torch.Tensor | None
+    coulomb_diag_blocks: torch.Tensor
+    si: torch.Tensor
+    sj: torch.Tensor
+    sr_unit: torch.Tensor | None = None
+    sr_g_bare: torch.Tensor | None = None
+    sr_u_bare: torch.Tensor | None = None
+    sr_a_long: torch.Tensor | None = None
+    sr_a_iso: torch.Tensor | None = None
+
+
+def _compute_sr_pair_coeffs(
+    pos64: torch.Tensor,
+    q64: torch.Tensor,
+    ii: torch.Tensor,
+    jj: torch.Tensor,
+    k: float,
+    alpha_eff: float,
+    a_sigma: float | None,
+    include_fixed_coulomb: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    dvec = pos64.index_select(0, ii) - pos64.index_select(0, jj)
+    r2 = (dvec * dvec).sum(dim=-1)
+    r = r2.sqrt().clamp_min(1e-8)
+    inv_r = 1.0 / r
+    inv_r2 = inv_r * inv_r
+    inv_r3 = inv_r2 * inv_r
+    unit = dvec * inv_r[:, None]
+
+    ar = alpha_eff * r
+    erfc_ar = torch.erfc(ar)
+    deriv_erf_a = (2.0 * alpha_eff / math.sqrt(math.pi)) * torch.exp(-(ar * ar))
+    g_sr_bare = erfc_ar * inv_r
+    first_sr_bare = -erfc_ar * inv_r2 - deriv_erf_a * inv_r
+    u_sr = (-k * first_sr_bare)[:, None] * unit
+
+    a_long = a_iso = None
+    if include_fixed_coulomb:
+        if a_sigma is None:
+            first_c = first_sr_bare
+            second_c = (
+                2.0 * alpha_eff * alpha_eff * deriv_erf_a
+                + 2.0 * deriv_erf_a * inv_r2
+                + 2.0 * erfc_ar * inv_r3
+            )
+        elif abs(a_sigma - alpha_eff) <= 1e-12:
+            first_c = None
+            second_c = None
+        else:
+            sr_sig = a_sigma * r
+            erf_s = torch.erf(sr_sig)
+            der_s = (2.0 * a_sigma / math.sqrt(math.pi)) * torch.exp(-(sr_sig * sr_sig))
+            first_true = der_s * inv_r - erf_s * inv_r2
+            second_true = -2.0 * a_sigma * a_sigma * der_s - 2.0 * der_s * inv_r2 + 2.0 * erf_s * inv_r3
+
+            erf_a = 1.0 - erfc_ar
+            first_lr = deriv_erf_a * inv_r - erf_a * inv_r2
+            second_lr = (
+                -2.0 * alpha_eff * alpha_eff * deriv_erf_a
+                - 2.0 * deriv_erf_a * inv_r2
+                + 2.0 * erf_a * inv_r3
+            )
+            first_c = first_true - first_lr
+            second_c = second_true - second_lr
+
+        if first_c is not None and second_c is not None:
+            scale = k * q64.index_select(0, ii) * q64.index_select(0, jj)
+            a_long = -(second_c - first_c * inv_r) * scale
+            a_iso = -(first_c * inv_r) * scale
+    return unit, g_sr_bare, u_sr, a_long, a_iso
+
+
+@torch.no_grad()
+def prepare_pme_state(
+    positions: torch.Tensor,
+    charges: torch.Tensor,
+    constant: float,
+    sigma: float | None = None,
+    *,
+    include_fixed_coulomb: bool = True,
+    alpha: float = 0.36,
+    sr_cutoff: float = 10.0,
+    base_h: float = 0.90,
+    max_cached_sr_pairs: int = 1_500_000,
+) -> PreparedPMEState:
+    """Precompute geometry-fixed PME grid, Green's function, unperturbed field/Hessian, and SR pair tables."""
+    n = int(positions.shape[0])
+    device = positions.device
+    pos64 = positions.detach().to(torch.float64)
+    q64 = charges.detach().reshape(-1).to(torch.float64)
+    k = float(constant)
+
+    if n <= 1:
+        empty_i32 = torch.empty(0, device=device, dtype=torch.int32)
+        empty_i64 = torch.zeros((n, 3), device=device, dtype=torch.int64)
+        empty_w = torch.zeros((n, 3, 6), device=device, dtype=torch.float64)
+        return PreparedPMEState(
+            n_atoms=n,
+            device=device,
+            constant=k,
+            include_fixed_coulomb=bool(include_fixed_coulomb),
+            alpha_eff=float(alpha),
+            a_sigma=None,
+            g0_self=0.0,
+            grid_shape=(16, 16, 16),
+            pos64=pos64,
+            q64=q64,
+            m0=empty_i64,
+            w0=empty_w,
+            w1=empty_w,
+            g_hat=torch.zeros((16, 16, 9), device=device, dtype=torch.complex128),
+            efield0_lr=torch.zeros((n, 3), device=device, dtype=torch.float64),
+            hess0_diag_lr=torch.zeros((n, 3, 3), device=device, dtype=torch.float64) if include_fixed_coulomb else None,
+            coulomb_diag_blocks=torch.zeros((n, 3, 3), device=device, dtype=torch.float64),
+            si=empty_i32,
+            sj=empty_i32,
+        )
+
+    origin, h, alpha_eff, a_sigma, _, grid_shape = _setup_pme_grid(
+        pos64, sigma=sigma, alpha=alpha, sr_cutoff=sr_cutoff, base_h=base_h
+    )
+    sr_cut = max(float(sr_cutoff), 3.65 / alpha_eff)
+    s = (pos64 - origin) / h
+    m0, w0, w1, w2 = _bspline6_weights_and_derivs(s, h)
+    g_hat = _build_isolated_green_rfft(*grid_shape, h, alpha_eff, k, device)
+
+    # Precompute FFT Pair 1 ONCE (monopoles q64 -> psi0_grid -> efield0_lr & 3x3 hess0_diag_lr)
+    rho0 = _spread_monopoles_and_dipoles(m0, w0, w1, grid_shape, q64, None)
+    psi0_grid = torch.fft.irfftn(torch.fft.rfftn(rho0) * g_hat, s=grid_shape)
+
+    eye3 = torch.eye(3, device=device, dtype=torch.float64)
+    if include_fixed_coulomb:
+        e_x = eye3[0].expand(n, 3).contiguous()
+        e_y = eye3[1].expand(n, 3).contiguous()
+        e_z = eye3[2].expand(n, 3).contiguous()
+        _, efield0_lr, col_x = _gather_potential_field_hessdiag(psi0_grid, m0, w0, w1, w2=w2, v=e_x, want_field=True)
+        _, _, col_y = _gather_potential_field_hessdiag(psi0_grid, m0, w0, w1, w2=w2, v=e_y, want_field=False)
+        _, _, col_z = _gather_potential_field_hessdiag(psi0_grid, m0, w0, w1, w2=w2, v=e_z, want_field=False)
+        assert efield0_lr is not None and col_x is not None and col_y is not None and col_z is not None
+        hess0_diag_lr = torch.stack((col_x, col_y, col_z), dim=-1)
+        hess0_diag_lr = 0.5 * (hess0_diag_lr + hess0_diag_lr.mT)
+        self_curv = k * (4.0 * (alpha_eff ** 3) / (3.0 * math.sqrt(math.pi)))
+        coul_diag = q64[:, None, None] * hess0_diag_lr + self_curv * (q64 * q64)[:, None, None] * eye3[None]
+    else:
+        _, efield0_lr, _ = _gather_potential_field_hessdiag(psi0_grid, m0, w0, w1, want_field=True)
+        assert efield0_lr is not None
+        hess0_diag_lr = None
+        coul_diag = torch.zeros((n, 3, 3), device=device, dtype=torch.float64)
+
+    g0_self = k * (2.0 * alpha_eff / math.sqrt(math.pi))
+    si, sj = cell_list_radius_pairs(pos64, sr_cut)
+    p_sr = int(si.numel())
+    sr_unit = sr_g_bare = sr_u_bare = sr_a_long = sr_a_iso = None
+
+    if p_sr > 0:
+        if p_sr <= max_cached_sr_pairs:
+            ii = si.long()
+            jj = sj.long()
+            sr_unit, sr_g_bare, sr_u_bare, sr_a_long, sr_a_iso = _compute_sr_pair_coeffs(
+                pos64, q64, ii, jj, k, alpha_eff, a_sigma, include_fixed_coulomb
+            )
+            if include_fixed_coulomb and sr_a_long is not None and sr_a_iso is not None:
+                c_sr = (
+                    sr_a_long[:, None, None] * (sr_unit[:, :, None] * sr_unit[:, None, :])
+                    + sr_a_iso[:, None, None] * eye3[None]
+                )
+                coul_diag.index_add_(0, ii, -c_sr)
+                coul_diag.index_add_(0, jj, -c_sr)
+        elif include_fixed_coulomb:
+            sr_chunk = 524_288
+            for s0 in range(0, p_sr, sr_chunk):
+                s1 = min(s0 + sr_chunk, p_sr)
+                ii_c = si[s0:s1].long()
+                jj_c = sj[s0:s1].long()
+                u_c, _, _, al_c, ai_c = _compute_sr_pair_coeffs(
+                    pos64, q64, ii_c, jj_c, k, alpha_eff, a_sigma, True
+                )
+                if al_c is not None and ai_c is not None:
+                    c_sr = al_c[:, None, None] * (u_c[:, :, None] * u_c[:, None, :]) + ai_c[:, None, None] * eye3[None]
+                    coul_diag.index_add_(0, ii_c, -c_sr)
+                    coul_diag.index_add_(0, jj_c, -c_sr)
+
+    coul_diag = 0.5 * (coul_diag + coul_diag.mT)
+    return PreparedPMEState(
+        n_atoms=n,
+        device=device,
+        constant=k,
+        include_fixed_coulomb=bool(include_fixed_coulomb),
+        alpha_eff=alpha_eff,
+        a_sigma=a_sigma,
+        g0_self=g0_self,
+        grid_shape=grid_shape,
+        pos64=pos64,
+        q64=q64,
+        m0=m0,
+        w0=w0,
+        w1=w1,
+        g_hat=g_hat,
+        efield0_lr=efield0_lr,
+        hess0_diag_lr=hess0_diag_lr,
+        coulomb_diag_blocks=coul_diag,
+        si=si,
+        sj=sj,
+        sr_unit=sr_unit,
+        sr_g_bare=sr_g_bare,
+        sr_u_bare=sr_u_bare,
+        sr_a_long=sr_a_long,
+        sr_a_iso=sr_a_iso,
+    )
+
+
+@torch.no_grad()
+def apply_prepared_pme_hvp(
+    state: PreparedPMEState,
+    v64: torch.Tensor,
+    dq64: torch.Tensor | None = None,
+    *,
+    fft_batch_size: int = 8,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply precomputed PME fixed-charge Coulomb + charge-flux operator in **1 FFT pair per probe**.
+
+    Supports single-probe `v64` of shape `(N, 3)` (`dq64` `(N,)`) returning `((N, 3), (N,))` AND
+    batched multi-probe `v64` of shape `(K, N, 3)` (`dq64` `(K, N)`) returning `((K, N, 3), (K, N))`.
+    """
+    n = state.n_atoms
+    device = state.device
+    is_multi = v64.ndim == 3
+    if is_multi:
+        k_probes = int(v64.shape[0])
+        v_kn3 = v64.to(device=device, dtype=torch.float64).reshape(k_probes, n, 3)
+    else:
+        k_probes = 1
+        v_kn3 = v64.to(device=device, dtype=torch.float64).reshape(1, n, 3)
+
+    if n <= 1 or k_probes == 0:
+        z_hv = torch.zeros((k_probes, n, 3), device=device, dtype=torch.float64)
+        z_dp = torch.zeros((k_probes, n), device=device, dtype=torch.float64)
+        return (z_hv, z_dp) if is_multi else (z_hv[0], z_dp[0])
+
+    has_dq = dq64 is not None
+    dq_kn = (
+        dq64.to(device=device, dtype=torch.float64).reshape(k_probes, n)
+        if has_dq
+        else None
+    )
+    q64 = state.q64
+    k = state.constant
+    inc_fc = state.include_fixed_coulomb
+
+    hv_kn3 = torch.zeros((k_probes, n, 3), device=device, dtype=torch.float64)
+    dphi_kn = torch.zeros((k_probes, n), device=device, dtype=torch.float64)
+
+    # 1. Long-range smooth grid pass (1 FFT pair per probe, batched across up to `fft_batch_size` probes!)
+    fb = max(1, int(fft_batch_size))
+    for k0 in range(0, k_probes, fb):
+        k1 = min(k0 + fb, k_probes)
+        kb = k1 - k0
+        if inc_fc or has_dq:
+            rhos = []
+            for ki in range(k0, k1):
+                dq_i = dq_kn[ki] if (has_dq and dq_kn is not None) else None
+                p_i = (q64[:, None] * v_kn3[ki]) if inc_fc else None
+                rhos.append(
+                    _spread_monopoles_and_dipoles(state.m0, state.w0, state.w1, state.grid_shape, dq_i, p_i)
+                )
+            if kb == 1:
+                dpsi_b = torch.fft.irfftn(
+                    torch.fft.rfftn(rhos[0]) * state.g_hat, s=state.grid_shape
+                ).unsqueeze(0)
+            else:
+                rho_stack = torch.stack(rhos, dim=0)
+                dpsi_b = torch.fft.irfftn(
+                    torch.fft.rfftn(rho_stack, dim=(-3, -2, -1)) * state.g_hat.unsqueeze(0),
+                    s=state.grid_shape,
+                    dim=(-3, -2, -1),
+                )
+
+            want_f = inc_fc or has_dq
+            for bi_loc, ki in enumerate(range(k0, k1)):
+                vk = v_kn3[ki]
+                dphi_lr, defield_lr, _ = _gather_potential_field_hessdiag(
+                    dpsi_b[bi_loc], state.m0, state.w0, state.w1, want_field=want_f
+                )
+                dp_k = dphi_lr - (vk * state.efield0_lr).sum(dim=-1)
+                if has_dq and dq_kn is not None:
+                    dp_k = dp_k - state.g0_self * dq_kn[ki]
+                dphi_kn[ki] = dp_k
+
+                if inc_fc:
+                    assert defield_lr is not None and state.hess0_diag_lr is not None
+                    hess0_vk = torch.bmm(state.hess0_diag_lr, vk[:, :, None]).squeeze(-1)
+                    if has_dq and dq_kn is not None:
+                        hv_kn3[ki] = (
+                            -dq_kn[ki][:, None] * state.efield0_lr
+                            - q64[:, None] * defield_lr
+                            + q64[:, None] * hess0_vk
+                        )
+                    else:
+                        hv_kn3[ki] = -q64[:, None] * defield_lr + q64[:, None] * hess0_vk
+                elif has_dq and dq_kn is not None:
+                    assert defield_lr is not None
+                    # When include_fixed_coulomb=False, only monopoles dq_i were spread onto dpsi_b!
+                    hv_kn3[ki] = -dq_kn[ki][:, None] * state.efield0_lr - q64[:, None] * defield_lr
+        else:
+            # Neither fixed_coulomb nor dq: only G_phi @ v needed for delta_phi!
+            rhos = [
+                _spread_monopoles_and_dipoles(state.m0, state.w0, state.w1, state.grid_shape, None, q64[:, None] * v_kn3[ki])
+                for ki in range(k0, k1)
+            ]
+            rho_stack = rhos[0].unsqueeze(0) if kb == 1 else torch.stack(rhos, dim=0)
+            dpsi_b = torch.fft.irfftn(
+                torch.fft.rfftn(rho_stack, dim=(-3, -2, -1)) * state.g_hat.unsqueeze(0),
+                s=state.grid_shape,
+                dim=(-3, -2, -1),
+            )
+            for bi_loc, ki in enumerate(range(k0, k1)):
+                dphi_lr, _, _ = _gather_potential_field_hessdiag(
+                    dpsi_b[bi_loc], state.m0, state.w0, state.w1, want_field=False
+                )
+                dphi_kn[ki] = dphi_lr - (v_kn3[ki] * state.efield0_lr).sum(dim=-1)
+
+    # 2. Vectorized short-range real-space correction across all K probes simultaneously!
+    p_sr = int(state.si.numel())
+    if p_sr > 0:
+        v_n3k = v_kn3.permute(1, 2, 0).contiguous()  # (N, 3, K)
+        hv_n3k = hv_kn3.permute(1, 2, 0).contiguous()  # (N, 3, K)
+        dp_nk = dphi_kn.transpose(0, 1).contiguous()  # (N, K)
+        dq_nk = dq_kn.transpose(0, 1).contiguous() if (has_dq and dq_kn is not None) else None
+
+        def _accum_sr_chunk(
+            ii: torch.Tensor,
+            jj: torch.Tensor,
+            unit: torch.Tensor,
+            g_sr_bare: torch.Tensor,
+            u_sr: torch.Tensor,
+            a_long: torch.Tensor | None,
+            a_iso: torch.Tensor | None,
+        ) -> None:
+            qi = q64.index_select(0, ii)
+            qj = q64.index_select(0, jj)
+            dv = v_n3k.index_select(0, jj) - v_n3k.index_select(0, ii)  # (P, 3, K)
+            dv_dot = (u_sr[:, :, None] * dv).sum(dim=1)  # (P, K)
+            dp_nk.index_add_(0, ii, qj[:, None] * dv_dot)
+            dp_nk.index_add_(0, jj, qi[:, None] * dv_dot)
+
+            if dq_nk is not None:
+                dqi = dq_nk.index_select(0, ii)
+                dqj = dq_nk.index_select(0, jj)
+                dp_nk.index_add_(0, ii, (k * g_sr_bare)[:, None] * dqj)
+                dp_nk.index_add_(0, jj, (k * g_sr_bare)[:, None] * dqi)
+
+                w_coef = dqi * qj[:, None] + dqj * qi[:, None]  # (P, K)
+                w_pair = u_sr[:, :, None] * w_coef[:, None, :]
+                hv_n3k.index_add_(0, jj, w_pair)
+                hv_n3k.index_add_(0, ii, -w_pair)
+
+            if inc_fc and a_long is not None and a_iso is not None:
+                u_dot_dv = (unit[:, :, None] * dv).sum(dim=1)  # (P, K)
+                msg = unit[:, :, None] * (a_long[:, None] * u_dot_dv)[:, None, :] + a_iso[:, None, None] * dv
+                hv_n3k.index_add_(0, ii, msg)
+                hv_n3k.index_add_(0, jj, -msg)
+
+        if state.sr_unit is not None and state.sr_g_bare is not None and state.sr_u_bare is not None:
+            _accum_sr_chunk(
+                state.si.long(),
+                state.sj.long(),
+                state.sr_unit,
+                state.sr_g_bare,
+                state.sr_u_bare,
+                state.sr_a_long,
+                state.sr_a_iso,
+            )
+        else:
+            sr_chunk = 524_288
+            for s0 in range(0, p_sr, sr_chunk):
+                s1 = min(s0 + sr_chunk, p_sr)
+                ii_c = state.si[s0:s1].long()
+                jj_c = state.sj[s0:s1].long()
+                u_c, g_c, usr_c, al_c, ai_c = _compute_sr_pair_coeffs(
+                    state.pos64, q64, ii_c, jj_c, k, state.alpha_eff, state.a_sigma, inc_fc
+                )
+                _accum_sr_chunk(ii_c, jj_c, u_c, g_c, usr_c, al_c, ai_c)
+
+        hv_kn3 = hv_n3k.permute(2, 0, 1).contiguous()
+        dphi_kn = dp_nk.transpose(0, 1).contiguous()
+
+    if is_multi:
+        return hv_kn3, dphi_kn
+    return hv_kn3[0], dphi_kn[0]
