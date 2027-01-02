@@ -26,7 +26,7 @@ def test_preparation_matches_runner_filtered_plan_and_reuses_cache(tmp_path, mon
     train, val = tmp_path / "train", tmp_path / "validation"
     shards(train, (2, 3, 351), "train")
     shards(val, (2,), "validation")
-    config = json.loads(Path("configs/hip_orb_omol25_distill.json").read_text())
+    config = json.loads((Path(__file__).resolve().parents[2] / "configs/hip_orb_omol25_distill.json").read_text())
     monkeypatch.setattr(OrbMolDataset, "__getitem__", lambda *_: pytest.fail("Planning must use metadata only"))
     args = (train, val, tmp_path / "train.npz", tmp_path / "val.npz", config, tmp_path / "run")
     first = prepare_data(*args)

@@ -267,6 +267,10 @@ def main() -> None:
     parser.add_argument("--max-spin", type=int, default=6)
     parser.add_argument("--max-force", type=float, default=10.0)
     parser.add_argument("--no-rigid-projection", action="store_true")
+    parser.add_argument("--precision", default="float32-highest", help="OrbMol backbone precision setting")
+    parser.add_argument("--fast-inference", action="store_true", help="Enable fused mixed-precision Tensor-Core + CUDA Graph inference")
+    parser.add_argument("--precision-mode", default="fp16_accurate", help="Fast inference precision mode (fp16_accurate, rescaled, fp16_ozaki2, bf16)")
+    parser.add_argument("--apply-orca-asr", action="store_true", help="Enforce acoustic sum rule on reference Hessian diagonal blocks before comparison")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--max-atoms", type=int, default=1024)
     parser.add_argument("--limit", type=int, default=0)
@@ -301,14 +305,16 @@ def main() -> None:
         args.checkpoint,
         orb_weights_path=args.orb_weights,
         device=args.device,
+        precision=args.precision,
         apply_rigid_projection=not args.no_rigid_projection,
+        fast_inference=args.fast_inference,
+        precision_mode=args.precision_mode,
     )
     preds = predictor.predict_batch(
         [it["atoms"] for it in items],
         charges=[it["charge"] for it in items],
         spins=[it["spin"] for it in items],
         max_atoms=args.max_atoms,
-        symmetrize=True,
     )
 
     metric_cols = (
@@ -321,7 +327,17 @@ def main() -> None:
     )
     per_rows = []
     for it, h_pred in zip(items, preds, strict=True):
-        m = evaluate_eckart_pair(h_pred, it["hessian"], it["atoms"])
+        h_ref = np.asarray(it["hessian"], dtype=np.float64)
+        if args.apply_orca_asr:
+            n_at = len(it["atoms"])
+            hb = 0.5 * (h_ref + h_ref.T)
+            hb = hb.reshape(n_at, 3, n_at, 3).copy()
+            for a_i in range(n_at):
+                hb[a_i, :, a_i, :] = 0.0
+                s_blk = hb[a_i].sum(axis=1)
+                hb[a_i, :, a_i, :] = -0.5 * (s_blk + s_blk.T)
+            h_ref = hb.reshape(3 * n_at, 3 * n_at)
+        m = evaluate_eckart_pair(h_pred, h_ref, it["atoms"])
         per_rows.append(
             {
                 "sample_id": it["sample_id"],

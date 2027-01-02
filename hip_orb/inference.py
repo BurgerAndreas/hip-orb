@@ -1,4 +1,4 @@
-"""High-level single-structure, batched, and matrix-free HVP inference for HIP-Orb checkpoints."""
+"""High-level single-structure, batched, and matrix-free HVP inference for HIP-Orb."""
 
 from __future__ import annotations
 
@@ -10,11 +10,11 @@ import torch
 from ase import Atoms
 from ase.data import atomic_masses
 
-from hip_orb.chunked_hvp import predict_hvp as _predict_hvp
 from hip_orb.graphs import canonical_message_graph, refresh_message_vectors
-from hip_orb.rigid_projection import RigidProjection
+from hip_orb.large.chunked_hvp import predict_cartesian_hvp
+from hip_orb.model import DEFAULT_HF_FILENAME, DEFAULT_HF_REPO_ID, HIPOrb
+from hip_orb.physics.rigid_projection import RigidProjection
 
-# Conversion factor from sqrt(eV / (amu * A^2)) to cm^-1 (CODATA 2018 / ASE).
 _EIG_TO_CM1 = 521.47083
 
 
@@ -28,10 +28,7 @@ def _prepare_atoms(atoms: Atoms, charge: int | None, spin: int | None) -> Atoms:
 
 
 def vibrational_frequencies_cm1(hessian: np.ndarray, atoms: Atoms) -> np.ndarray:
-    """Compute signed harmonic vibrational frequencies (cm^-1) via mass-weighted Eckart projection.
-
-    Negative values indicate imaginary modes (negative eigenvalues of the projected Hessian).
-    """
+    """Compute signed harmonic vibrational frequencies (cm^-1) via mass-weighted Eckart projection."""
     pos = np.asarray(atoms.get_positions(), dtype=np.float64)
     masses = np.asarray([atomic_masses[int(z)] for z in atoms.get_atomic_numbers()], dtype=np.float64)
     n = len(masses)
@@ -63,94 +60,45 @@ def vibrational_frequencies_cm1(hessian: np.ndarray, atoms: Atoms) -> np.ndarray
 
 
 class HIPOrbPredictor:
-    """Frozen-backbone HIP-Orb Hessian predictor supporting single, batched, and matrix-free HVP inference."""
+    """High-level HIP-Orb predictor supporting single, batched, fast Tensor-Core, and matrix-free HVP inference."""
 
     def __init__(
         self,
-        checkpoint_path: str | Path,
+        checkpoint_path: str | Path | None = None,
         orb_weights_path: str | Path | None = None,
         device: str = "cuda",
         *,
+        repo_id: str = DEFAULT_HF_REPO_ID,
+        filename: str = DEFAULT_HF_FILENAME,
         precision: str = "float32-highest",
         apply_rigid_projection: bool = True,
         rigid_projection_steps: int = 6,
+        fast_inference: bool = False,
+        precision_mode: str = "fp16_accurate",
+        **fast_kwargs,
     ) -> None:
         self.device = str(device)
+        if checkpoint_path is None:
+            from huggingface_hub import hf_hub_download
+
+            checkpoint_path = hf_hub_download(repo_id=repo_id, filename=filename, repo_type="dataset")
         self.checkpoint_path = Path(checkpoint_path)
-        ckpt = torch.load(self.checkpoint_path, map_location="cpu", weights_only=False)
-        self.state = ckpt
-        hc = ckpt["head_config"]
-
-        if hc.get("head_type") == "cartesian_tensor_o3":
-            from hip_orb.cartesian_tensor_head import CartesianTensorHIPOrb as ModelCls
-
-            extra = dict(
-                readout_version=int(hc.get("readout_version", 1)),
-                born_huang_basis=bool(hc.get("born_huang_basis", False)),
-                charge_response_v2=bool(hc.get("charge_response_v2", False)),
-                num_angular_channels=int(hc.get("num_angular_channels", 8)),
-            )
-        elif hc.get("head_type") == "equivariant_so2_l2":
-            from hip_orb.equivariant_head import EquivariantHIPOrb as ModelCls
-
-            extra = {}
-        else:
-            from hip_orb.benchmark import enable_batched_harmonics
-            from hip_orb.benchmark_speed import head_options
-            from hip_orb.model import HIPOrb
-
-            enable_batched_harmonics()
-            options = head_options(dict(hc))
-            options["cutoff"] = hc.get("cutoff")
-            if hc.get("extra_orb_initialization") == "random":
-                options.setdefault("orb_initialization", "random")
-            self.model = HIPOrb.pretrained(
-                device=self.device,
-                precision=precision,
-                weights_path=orb_weights_path,
-                **options,
-            )
-            self.model.head.load_state_dict(ckpt["head"], strict=True)
-            self.model.eval().requires_grad_(False)
-            self.projector = None
-            return
-
-        self.model = ModelCls.pretrained(
+        self.state = torch.load(self.checkpoint_path, map_location="cpu", weights_only=False)
+        self.model = HIPOrb.from_checkpoint(
+            self.checkpoint_path,
             device=self.device,
             precision=precision,
-            weights_path=orb_weights_path,
-            channels=int(hc["channels"]),
-            num_layers=int(hc["num_layers"]),
-            msg_cutoff=float(hc["msg_cutoff"]),
-            readout_cutoff=float(hc["cutoff"]),
-            decay_scale=float(hc["decay_scale"]),
-            charge_flux_cutoff=float(hc["charge_flux_cutoff"]),
-            use_charge_flux=bool(hc["use_charge_flux"]),
-            use_zbl=bool(hc["use_zbl"]),
-            num_orb_layers=int(hc["num_orb_layers"]),
-            readout_hidden=int(hc["readout_hidden"]),
-            use_bf16_gemms=False,
-            **extra,
+            orb_weights_path=orb_weights_path,
+            fast_inference=fast_inference,
+            precision_mode=precision_mode,
+            apply_rigid_projection=apply_rigid_projection,
+            rigid_steps=rigid_projection_steps,
+            **fast_kwargs,
         )
-        self.model.head.load_state_dict(ckpt["head"], strict=True)
-        if ckpt.get("ema") is not None and "shadow" in ckpt["ema"]:
-            with torch.no_grad():
-                for name, param in self.model.head.named_parameters():
-                    if name in ckpt["ema"]["shadow"]:
-                        param.copy_(ckpt["ema"]["shadow"][name].to(device=self.device, dtype=param.dtype))
-        if ckpt.get("base") is not None:
-            self.model.base.load_state_dict(ckpt["base"], strict=True)
-            if ckpt.get("base_ema") is not None and "shadow" in ckpt["base_ema"]:
-                with torch.no_grad():
-                    for name, param in self.model.base.named_parameters():
-                        if name in ckpt["base_ema"]["shadow"]:
-                            param.copy_(ckpt["base_ema"]["shadow"][name].to(device=self.device, dtype=param.dtype))
-        self.model.eval().requires_grad_(False)
-
         self.projector: RigidProjection | None = None
-        if apply_rigid_projection and ckpt.get("table") is not None:
+        if apply_rigid_projection and self.state.get("table") is not None:
             self.projector = RigidProjection(
-                np.asarray(ckpt["table"]), steps=rigid_projection_steps
+                np.asarray(self.state["table"]), steps=rigid_projection_steps
             ).to(self.device).eval()
 
     def _build_graph(self, atoms_list: Sequence[Atoms]):
@@ -163,67 +111,62 @@ class HIPOrbPredictor:
         charges: Sequence[int | None] | None = None,
         spins: Sequence[int | None] | None = None,
         *,
-        max_atoms: int = 1024,
-        symmetrize: bool = True,
-    ) -> list[np.ndarray]:
-        """Predict Cartesian Hessians ``[(3N, 3N) float32]`` for a list of ASE ``Atoms``."""
+        max_atoms: int = 512,
+        as_numpy: bool = True,
+    ) -> list[np.ndarray] | list[torch.Tensor]:
         if not atoms_list:
             return []
-        prepared = [
-            _prepare_atoms(
-                a,
-                None if charges is None else charges[i],
-                None if spins is None else spins[i],
-            )
-            for i, a in enumerate(atoms_list)
-        ]
+        qs = [None] * len(atoms_list) if charges is None else list(charges)
+        ss = [None] * len(atoms_list) if spins is None else list(spins)
+        prepared = [_prepare_atoms(a, q, s) for a, q, s in zip(atoms_list, qs, ss, strict=True)]
 
-        results: list[np.ndarray] = []
-        idx = 0
-        while idx < len(prepared):
-            end = idx
-            atom_sum = 0
-            while end < len(prepared) and (end == idx or atom_sum + len(prepared[end]) <= max_atoms):
-                atom_sum += len(prepared[end])
-                end += 1
-            sub = prepared[idx:end]
-            g = self._build_graph(sub)
-            with torch.no_grad():
-                out = self.model(g)
-                if isinstance(out, dict):
-                    out = out["hessian"]
-                if not isinstance(out, (list, tuple)):
-                    # Split packed or single tensor
-                    if len(sub) == 1:
-                        out = [out]
-                    else:
-                        widths = [9 * len(a) * len(a) for a in sub]
-                        flat = out.reshape(-1)
-                        offs = np.r_[0, np.cumsum(widths)]
-                        out = [flat[int(offs[j]) : int(offs[j + 1])] for j in range(len(sub))]
+        outputs: list[np.ndarray | torch.Tensor] = []
+        chunk: list[Atoms] = []
+        chunk_atoms = 0
+        for a in prepared:
+            if chunk and chunk_atoms + len(a) > max_atoms:
+                outputs.extend(self._predict_chunk(chunk, as_numpy=as_numpy))
+                chunk, chunk_atoms = [], 0
+            chunk.append(a)
+            chunk_atoms += len(a)
+        if chunk:
+            outputs.extend(self._predict_chunk(chunk, as_numpy=as_numpy))
+        return outputs
 
-            forces_sub = None
-            if self.projector is not None:
-                with torch.enable_grad():
-                    ef = self.model.base(g)
-                f_all = ef[self.model.base.grad_forces_name].detach().double()
-                offs_a = np.r_[0, np.cumsum([len(a) for a in sub])]
-                forces_sub = [f_all[int(offs_a[j]) : int(offs_a[j + 1])] for j in range(len(sub))]
+    def _predict_chunk(self, chunk: list[Atoms], *, as_numpy: bool) -> list[np.ndarray | torch.Tensor]:
+        fast_pred = getattr(self.model, "_fast_predictor", None)
+        if fast_pred is not None:
+            hs = self.model.predict_hessians(chunk, as_tensor=False, project_rigid=self.projector is not None)
+            if isinstance(hs, torch.Tensor):
+                hs = list(hs.unbind(0))
+            return [h.detach().cpu().numpy() if as_numpy else h.detach() for h in hs]
 
-            for j, a in enumerate(sub):
-                n = len(a)
-                h_t = out[j].reshape(3 * n, 3 * n).double()
-                if self.projector is not None and forces_sub is not None:
-                    with torch.no_grad():
-                        pos64 = torch.as_tensor(a.get_positions(), device=self.device, dtype=torch.float64)
-                        z_t = torch.as_tensor(a.get_atomic_numbers(), device=self.device, dtype=torch.long)
-                        h_t = self.projector(h_t, pos64, forces_sub[j], z_t)
-                h = h_t.detach().float().cpu().numpy()
-                if symmetrize:
-                    h = (0.5 * (h + h.T)).astype(np.float32)
-                results.append(h)
-            idx = end
-        return results
+        graph = self._build_graph(chunk)
+        forces_list: list[torch.Tensor] | None = None
+        if self.projector is not None:
+            with torch.enable_grad():
+                pred = self.model.base.predict(graph)
+            f_key = getattr(self.model.base, "grad_forces_name", "grad_forces")
+            raw_f = pred[f_key].detach()
+            sizes = [len(a) for a in chunk]
+            forces_list = list(raw_f.split(sizes, dim=0))
+
+        with torch.no_grad():
+            feats = self.model.features(graph)
+            hessians = self.model.head(feats, as_tensor=False)
+            if isinstance(hessians, torch.Tensor):
+                hessians = [hessians[i] for i in range(hessians.shape[0])]
+
+            results: list[np.ndarray | torch.Tensor] = []
+            for idx, (h_raw, a) in enumerate(zip(hessians, chunk, strict=True)):
+                h = 0.5 * (h_raw + h_raw.T)
+                if self.projector is not None and forces_list is not None:
+                    pos_t = torch.as_tensor(a.get_positions(), device=self.device, dtype=h.dtype)
+                    z_t = torch.as_tensor(a.get_atomic_numbers(), device=self.device, dtype=torch.long)
+                    h = self.projector(h, pos_t, forces_list[idx].to(h.dtype), z_t)
+                    h = 0.5 * (h + h.T)
+                results.append(h.detach().cpu().numpy() if as_numpy else h.detach())
+            return results
 
     def predict_atoms(
         self,
@@ -231,30 +174,30 @@ class HIPOrbPredictor:
         charge: int | None = None,
         spin: int | None = None,
         *,
-        symmetrize: bool = True,
-    ) -> np.ndarray:
-        """Predict the ``(3N, 3N)`` float32 Cartesian Hessian for a single ASE ``Atoms``."""
-        return self.predict_batch([atoms], [charge], [spin], symmetrize=symmetrize)[0]
+        as_numpy: bool = True,
+    ) -> np.ndarray | torch.Tensor:
+        return self.predict_batch([atoms], charges=[charge], spins=[spin], as_numpy=as_numpy)[0]
 
     @torch.no_grad()
     def predict_hvp(
         self,
         atoms: Atoms,
-        vector: np.ndarray | torch.Tensor,
+        displacement: np.ndarray | torch.Tensor,
         charge: int | None = None,
         spin: int | None = None,
         *,
-        chunk_pairs: int = 131072,
-        pme_threshold: int = 4096,
-    ) -> np.ndarray:
-        """Streamed matrix-free Hessian-vector product ``H @ vector`` in O(N + chunk_pairs) memory."""
+        coulomb_cutoff: float | None = None,
+        chunk_pairs: int = 65536,
+        as_numpy: bool = True,
+    ) -> np.ndarray | torch.Tensor:
         a = _prepare_atoms(atoms, charge, spin)
-        g = self._build_graph([a])
-        hv = _predict_hvp(
+        graph = self._build_graph([a])
+        v = torch.as_tensor(displacement, device=self.device, dtype=torch.float64).reshape(len(a), 3)
+        hv = predict_cartesian_hvp(
             self.model,
-            g,
-            vector,
+            graph,
+            v,
+            coulomb_cutoff=coulomb_cutoff,
             chunk_pairs=chunk_pairs,
-            pme_threshold=pme_threshold,
         )
-        return hv.detach().float().reshape(-1).cpu().numpy()
+        return hv.detach().cpu().numpy() if as_numpy else hv.detach()

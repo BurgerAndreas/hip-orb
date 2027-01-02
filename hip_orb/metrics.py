@@ -65,12 +65,6 @@ def rotate_hessians(hessians, rotation):
     """Rotate atom-pair blocks without a dense Kronecker matrix."""
     if hessians.shape[-1] != hessians.shape[-2] or hessians.shape[-1] % 3:
         raise ValueError('Hessians require square dimensions divisible by three')
-    if (hessians.is_cuda and hessians.dtype == torch.float32 and hessians.is_contiguous()
-            and rotation.shape == (3, 3)
-            and rotation.device == hessians.device and rotation.dtype == hessians.dtype
-            and not (torch.is_grad_enabled() and rotation.requires_grad)):
-        from hip_orb.block_rotation import rotate_blocks
-        return rotate_blocks(hessians, rotation.contiguous())
     n = hessians.shape[-1] // 3
     blocks = hessians.reshape(*hessians.shape[:-2], n, 3, n, 3).movedim(-3, -2)
     r = rotation[..., None, None, :, :]

@@ -1,23 +1,25 @@
 # HIP-Orb
 
-Computing molecular Hessians from foundation interatomic potentials by automatic differentiation is slow and memory-intensive. We attach an $O(3)$-equivariant Cartesian Hessian head (`CartesianTensorHIPOrb`) to the frozen **OrbMol-v2** backbone, following [Hessian Interatomic Potentials (HIP)](https://arxiv.org/abs/2509.21624). Because the backbone stays frozen, energies and forces remain identical to OrbMol-v2, while Hessians and Hessian-vector products come from a single forward pass combining 7 Å Cartesian message blocks, a 12 Å parity-split readout, analytical short-range ZBL and electrostatic terms, and custom Triton kernels.
+Computing molecular Hessians from foundation interatomic potentials by automatic differentiation requires $3N$ backward passes. **HIP-Orb** attaches an $O(3)$-equivariant Cartesian Hessian head (`HIPOrb`, 22.7M parameters) to the frozen **OrbMol-v2** backbone, following [Hessian Interatomic Potentials (HIP)](https://arxiv.org/abs/2509.21624). Because the backbone stays frozen, energies and forces remain identical to OrbMol-v2, while Hessians and Hessian-vector products come from a single forward pass combining 7 Å Cartesian message passing, a 12 Å parity-split undirected readout, analytical ZBL and damped Coulomb derivatives with 6 Å charge-flux polarization, and custom Triton kernels across NVIDIA A100, L40S, and H100 GPUs.
+
+For batched GPU geometry relaxation, transition-state search, NEB, IRC, and sparse macromolecular solvers, see [`HIPO`](https://github.com/BurgerAndreas/HIPO). For the companion spherical-harmonic model on UMA-S-1.2, see [`hip-uma`](https://github.com/BurgerAndreas/hip-uma).
 
 ## Checkpoints and Datasets
 
 ### Checkpoints ([`andreasburger/HIP-OrbMol-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-OrbMol-OMol25/tree/main/checkpoints))
 
-| Model | Intended use | Training | Hugging Face dataset path | SHA-256 |
-|---|---|---|---|---|
-| **HIP-Orb-DFT** *(Default)* | General chemistry, frequencies, and DFT-grade curvature | OMol25 autograd distillation, then ωB97M-D4/def2-TZVPD fine-tuning | `checkpoints/hip-orb-dft/head.pt` | `0f9d0dd009ca11360eec933e3f9b50d9a5a5d004ce013dc4e411f870745f3cf5` |
-| **HIP-Orb** | Fast surrogate matching OrbMol-v2 autograd Hessians | OMol25 autograd distillation | `checkpoints/hip-orb/head.pt` | `26be0ebf4d212dac0132a03c3786ea40e78079a2cef1e634ee6669ea8d00a0d4` |
+| Model | Training | Hugging Face dataset path | SHA-256 |
+|---|---|---|---|
+| **HIP-Orb-DFT** *(Default)* | Distilled on OMol25 OrbMol-v2 Hessians, then fine-tuned on $\omega$B97M-D4/def2-TZVPD DFT Hessians with `RigidProjection` | `checkpoints/hip-orb-dft/head.pt` | `0f9d0dd009ca11360eec933e3f9b50d9a5a5d004ce013dc4e411f870745f3cf5` |
+| **HIP-Orb** | Distilled on OMol25 OrbMol-v2 Hessians (no DFT fine-tuning) | `checkpoints/hip-orb/head.pt` | `26be0ebf4d212dac0132a03c3786ea40e78079a2cef1e634ee6669ea8d00a0d4` |
 
 ### Datasets on Hugging Face
 
 | Dataset | Contents |
 |---|---|
-| [`andreasburger/HIP-OrbMol-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-OrbMol-OMol25) | 10.8M train and 200k validation OMol25 OrbMol-v2 autograd Hessian shards |
-| [`andreasburger/HIP-UMA-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-UMA-OMol25) | `dft_validation/` and `training_additions/` (ωB97M-D4/def2-TZVPD DFT Hessians) and `evaluation/` (accuracy, finite-difference, large-system, curvature, and reaction probes) |
-| [`andreasburger/Hessians-LoT`](https://huggingface.co/datasets/andreasburger/Hessians-LoT) | Hessians from DFT, UMA, and xTB compared against ωB97M-D4/def2-QZVPPD |
+| [`andreasburger/HIP-OrbMol-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-OrbMol-OMol25) | 10.8M training and 200k validation OMol25 OrbMol-v2 autograd Hessian shards, plus released checkpoints |
+| [`andreasburger/HIP-UMA-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-UMA-OMol25) | $\omega$B97M-D4/def2-TZVPD DFT fine-tuning and test Hessians, finite-difference probes, protein benchmarks, and reaction seeds |
+| [`andreasburger/Hessians-LoT`](https://huggingface.co/datasets/andreasburger/Hessians-LoT) | Level-of-theory Hessian comparisons against $\omega$B97M-D4/def2-QZVPPD |
 
 ## Installation
 
@@ -25,125 +27,55 @@ Computing molecular Hessians from foundation interatomic potentials by automatic
 pip install -e ".[hip]" huggingface_hub
 ```
 
-OrbMol-v2 backbone weights download automatically on first use, or you can pass `orb_weights_path="/path/to/orbmol-v2.ckpt"`. Downloading the HIP head from [`andreasburger/HIP-OrbMol-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-OrbMol-OMol25) requires dataset access and `hf auth login`.
+Accept dataset access on [`andreasburger/HIP-OrbMol-OMol25`](https://huggingface.co/datasets/andreasburger/HIP-OrbMol-OMol25) and authenticate once with `hf auth login` (or set `HF_TOKEN`). OrbMol-v2 backbone weights download automatically on first use.
 
-## Usage Examples
+## Quick Start
 
-### Hessian and Vibrational Frequencies for One Molecule
+### Single-Molecule and Batched Hessians
 
 ```python
 from ase.build import molecule
-from huggingface_hub import hf_hub_download
-from hip_orb.inference import HIPOrbPredictor, vibrational_frequencies_cm1
+from hip_orb import HIPOrbPredictor, vibrational_frequencies_cm1
 
-ckpt = hf_hub_download(
-    repo_id="andreasburger/HIP-OrbMol-OMol25",
-    filename="checkpoints/hip-orb-dft/head.pt",
-    repo_type="dataset",
-)
-predictor = HIPOrbPredictor(ckpt, device="cuda")
+# Auto-downloads HIP-Orb-DFT + RigidProjection; fast_inference enables Tensor-Core + CUDA Graph execution
+predictor = HIPOrbPredictor(device="cuda", fast_inference=True, precision_mode="fp16_accurate")
 
 atoms = molecule("CH3COOH")
-hessian = predictor.predict_atoms(atoms, charge=0, spin=1)  # (3N, 3N) eV/A^2
-freqs = vibrational_frequencies_cm1(hessian, atoms)         # cm^-1
+hessian = predictor.predict_atoms(atoms, charge=0, spin=1)  # (3N, 3N) in eV/A^2
+freqs = vibrational_frequencies_cm1(hessian, atoms)         # signed cm^-1 (negative = imaginary)
 ```
 
-### Batched Inference
-
-`predict_batch` packs multiple molecules into one frozen OrbMol-v2 and HIP head pass and splits large lists automatically by `max_atoms`.
+### Fused `(E, F, H)` and Zero-Copy GPU Padded Batches
 
 ```python
-from ase.build import molecule
-from hip_orb.inference import HIPOrbPredictor
+from hip_orb import HIPOrb
 
-predictor = HIPOrbPredictor(ckpt, device="cuda")
-
-mols = [molecule("H2O"), molecule("CH4"), molecule("C6H6"), molecule("CH3COOH")]
-charges = [0, 0, 0, 0]
-spins = [1, 1, 1, 1]
-
-hessians = predictor.predict_batch(mols, charges=charges, spins=spins, max_atoms=1024)
-# hessians[i] has shape (3 * len(mols[i]), 3 * len(mols[i])) in eV/A^2
+model = HIPOrb.from_checkpoint(device="cuda", fast_inference=True, precision_mode="fp16_accurate")
+energies, forces, hessians = model.predict_energy_forces_hessian([atoms], project_rigid=True)
 ```
 
-### Streamed Hessian-Vector Products for Large Molecules
-
-`predict_hvp` computes $H v$ in $O(N)$ peak memory using chunked pair evaluation and switches automatically to linear-scaling B-spline PME electrostatics above `pme_threshold` atoms.
+### Macromolecular $O(N \log N)$ PME Krylov HVPs ($N = 1{,}000 \dots 100{,}000+$)
 
 ```python
-import numpy as np
+import torch
+from hip_orb import HIPOrb, prepare_cartesian_hvp, evaluate_large_energy_forces
 
-v = np.random.default_rng(0).standard_normal(3 * len(atoms)).astype(np.float32)
-hv = predictor.predict_hvp(atoms, v, charge=0, spin=1, chunk_pairs=131072, pme_threshold=4096)
+model = HIPOrb.from_checkpoint(device="cuda", fast_inference=True, precision_mode="fp16_accurate")
+
+# Tiled, activation-checkpointed O(N log N) energy and conservative forces
+energy_eV, forces = evaluate_large_energy_forces(model, positions, atomic_numbers)
+
+# Precompute 12 A short-range blocks + isolated Order-6 B-spline PME grid once per geometry (~1 ms/matvec at N=6,000)
+hvp_op = prepare_cartesian_hvp(model, positions, atomic_numbers)
+hv = hvp_op.matvec(torch.randn(len(positions), 3, device="cuda", dtype=torch.float64))
 ```
 
-### Geometry Optimization and Transition-State Search
+## Training and DFT Evaluation
 
-For GPU-batched geometry optimization (HIP-L-BFGS, KNM, and RFO), NEB, P-RFO saddle search, and IRC built on HIP-Orb, see the **[HIPO](https://github.com/BurgerAndreas/HIPO)** repository.
+- **Stage-1 distillation (1M steps on OMol25 autograd shards):** `python -m hip_orb.training.distill` using [`configs/hip_orb_omol25_distill.json`](configs/hip_orb_omol25_distill.json).
+- **Stage-2 DFT fine-tuning (3,500 steps with differentiable `RigidProjection` and replay):** `python -m hip_orb.training.finetune` using [`configs/hip_orb_omol25_dft_finetune.json`](configs/hip_orb_omol25_dft_finetune.json).
+- **DFT benchmark evaluation:** `python tools/eval_dft.py --checkpoint /path/to/head.pt --data /path/to/dft_validation.npz`.
 
-## Training and Evaluation
+## License
 
-### Stage-1 Autograd Distillation on OMol25
-
-Reference hyperparameters live in [`configs/hip_orb_omol25_distill.json`](configs/hip_orb_omol25_distill.json).
-
-```bash
-python -m torch.distributed.run --standalone --nproc_per_node=4 -m hip_orb.packed_eq_training \
-  --train-index /path/to/omol25_train_index.npz \
-  --validation-index /path/to/omol25_val200k_index.npz \
-  --output /path/to/stage1_out \
-  --arch cartesian --channels 256 --num-layers 3 --readout-hidden 512 --readout-version 2 \
-  --msg-cutoff 7.0 --readout-cutoff 12.0 --decay-scale 3.5 --charge-flux-cutoff 6.0 \
-  --clean-teacher-eckart --born-huang-basis --charge-response-v2 --num-angular-channels 8 \
-  --use-bf16-gemms --compile-backbone --compile-head \
-  --loss-mode composite --lambda-rot 0.5 --lambda-hvp 0.5 \
-  --lr 6.5e-4 --warmup-steps 5000 --max-steps 1000000 --ema-decay 0.9995
-```
-
-### Stage-2 Fine-Tuning on DFT Hessians
-
-Reference hyperparameters live in [`configs/hip_orb_omol25_dft_finetune.json`](configs/hip_orb_omol25_dft_finetune.json).
-
-```bash
-python -m hip_orb.dft_eq_finetune \
-  --init-checkpoint /path/to/stage1_out/checkpoint_latest.pt \
-  --dft-train-h5 /path/to/dft_train_shard.h5 \
-  --dft-val-npz /path/to/dft_validation.npz \
-  --train-index /path/to/omol25_train_index.npz \
-  --output /path/to/stage2_out \
-  --clean-teacher-eckart --steps 3500 --lr 2.5e-5 \
-  --replay-weight 0.12 --replay-every 2 --eig-weight 1.35 \
-  --selection-metric relative_frobenius
-```
-
-### Evaluation on 200k Autograd Hessians and DFT Suites
-
-`hip_orb.eval_paper_suite` runs the unified 200k autograd validation, DFT accuracy, and thermochemistry evaluation. For standalone DFT evaluation, `tools/eval_dft.py` filters by default to `ref_ok` structures in the reasonable-chemistry subset (`|Q| <= 2 + N/50`, `2S + 1 <= 6`, and `fmax <= 10 eV/A` when forces are present) and reports mass-weighted Eckart eigenvalue MAE, lowest-eigenvector cosine similarity, and relative Frobenius error.
-
-```bash
-python -m hip_orb.eval_paper_suite \
-  --model hip_orb_dft=/path/to/head.pt \
-  --val200k-index /path/to/omol25_val200k_index.npz \
-  --dft-val-npz /path/to/dft_validation.npz \
-  --output /path/to/eval_out
-
-python tools/eval_dft.py \
-  --checkpoint /path/to/head.pt \
-  --ref /path/to/dft_validation.npz \
-  --out-csv results_dft.csv \
-  --out-json summary_dft.json
-```
-
-## Testing
-
-```bash
-pytest tests/hip/
-```
-
-## Branch History
-
-Development history remains available on tag [`v0.1.0`](https://github.com/BurgerAndreas/hip-orb/tree/v0.1.0) and the [`feat/pure-cartesian-v2`](https://github.com/BurgerAndreas/hip-orb/tree/feat/pure-cartesian-v2) and [`architecture-size-charge`](https://github.com/BurgerAndreas/hip-orb/tree/architecture-size-charge) branches.
-
-## Acknowledgements and License
-
-Built on [`orb-models`](https://github.com/orbital-materials/orb-models) by Orbital Materials and released under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.
+Apache-2.0. Vendored `orb_models` retains Orbital Materials' Apache-2.0 license (`LICENSE`, `NOTICE`).

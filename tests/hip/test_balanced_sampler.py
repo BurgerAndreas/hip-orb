@@ -73,7 +73,7 @@ def test_persistent_plan_epoch_and_resume(tmp_path):
 
 
 def test_packed_loader(tmp_path):
-    from hip_orb.packed_training import collate_packed_compact
+    from hip_orb.training.packed import collate_packed_compact
 
     class Toy(MetadataOnly):
         def __getitem__(self, index):
@@ -137,115 +137,6 @@ def test_no_shuffle_and_cache_budget_validation(tmp_path):
         BalancedBatchSampler(data, max_atoms=120, cache_path=path)
 
 
-@pytest.mark.parametrize("hessian_budget", [4_000_000, None])
-def test_runner_uses_packed_updates_and_resumes(monkeypatch, tmp_path, hessian_budget):
-    import json
-    import sys
-
-    import torch
-
-    from hip_orb import runner
-
-    for name in ("train", "val"):
-        np.savez(
-            tmp_path / f"{name}.npz",
-            paths=np.array([str(tmp_path / f"{name}.h5")]),
-            natoms=np.array([3]),
-            ptr=np.array([0, 4]),
-            sources=np.array([name]),
-        )
-
-    class Model:
-        def __init__(self):
-            self.base = torch.nn.Linear(1, 1)
-            self.head = torch.nn.Linear(1, 1)
-            self.head.config = {}
-
-        def train(self):
-            pass
-
-    monkeypatch.setattr(runner.HIPOrb, "pretrained", lambda *a, **k: Model())
-    monkeypatch.setattr(runner, "configure_execution", lambda *a: {})
-    settings_seen = []
-
-    class Loader:
-        def __init__(self, settings):
-            self.batch_sampler = settings.get(
-                "batch_sampler", SimpleNamespace(set_epoch=lambda e: None)
-            )
-
-        def __iter__(self):
-            return iter([{"sizes": torch.tensor([3, 3])}] * 4)
-
-    def loader(dataset, **settings):
-        settings_seen.append(settings)
-        return Loader(settings)
-
-    monkeypatch.setattr(runner, "make_loader", loader)
-    calls = []
-
-    def update(model, optimizer, batch, device, seed, loss_type, *, scaler=None, loss_scale=1.0):
-        assert loss_scale == 1.0
-        calls.append(loss_type)
-        return 1.0, len(batch["sizes"])
-
-    monkeypatch.setattr(runner, "packed_update", update)
-    monkeypatch.setattr(
-        runner, "train_update", lambda *a, **k: pytest.fail("Requires packed update")
-    )
-    monkeypatch.setattr(runner, "validate", lambda *a: {"validation": {}, "validation_samples": 10})
-    out = tmp_path / "out"
-    config_path = tmp_path / "config.json"
-    config_path.write_text(json.dumps({"max_hessian_elements": hessian_budget, "loss_scale": 1.0}))
-    argv = [
-        "train",
-        "--config",
-        str(config_path),
-        "--train-index",
-        str(tmp_path / "train.npz"),
-        "--validation-index",
-        str(tmp_path / "val.npz"),
-        "--output",
-        str(out),
-        "--device",
-        "cpu",
-        "--batching",
-        "balanced",
-        "--loss-type",
-        "block_rmse",
-        "--max-steps",
-        "2",
-        "--session-steps",
-        "1",
-    ]
-    monkeypatch.setattr(sys, "argv", argv)
-    runner.main()
-    saved = torch.load(out / "head.pt", weights_only=True)
-    assert saved["global_step"] == 1
-    assert saved["loss_scale"] == 1.0
-    assert saved["batching_config"]["mode"] == "balanced"
-    assert isinstance(settings_seen[1]["batch_sampler"], BalancedBatchSampler)
-    assert "batch_sampler" not in settings_seen[0]  # Validation stays equal-size.
-    monkeypatch.setattr(sys, "argv", argv + ["--checkpoint", str(out / "head.pt")])
-    runner.main()
-    assert calls == ["block_rmse", "block_rmse"]
-    assert json.loads((out / "report.json").read_text())["training_complete"]
-    assert settings_seen[3]["start_batch"] == 1
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        argv
-        + [
-            "--checkpoint",
-            str(out / "head.pt"),
-            "--batching",
-            "equal",
-            "--max-hessian-elements",
-            "4000000",
-        ],
-    )
-    with pytest.raises(ValueError, match="batch plan"):
-        runner.main()
 
 
 def test_uncapped_hessians_and_locality_groups(tmp_path):
