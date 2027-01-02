@@ -11,6 +11,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from hip_orb.block_layout import layout
 from hip_orb.fast.backbone import FusedOrbBackbone
 from hip_orb.fast.head import FusedCartesianHeadInference, FusedHIPOrbHead, fast_rigid_project_equal
 from hip_orb.fast.ops import equal_size_layout_cache

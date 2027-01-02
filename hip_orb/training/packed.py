@@ -184,13 +184,6 @@ def packed_graph(batch, adapter, device):
     return refresh_message_vectors(canonical_message_graph(graph))
 
 
-def _segmented_projection(blocks, indices, sizes):
-    row, col, owner = (indices[k] for k in ("block_row", "block_col", "block_owner"))
-    node_owner = indices["node_owner"]
-    n = sizes.to(blocks.device)
-    lengths = n[node_owner]
-
-
 @lru_cache(maxsize=8)
 def atomic_mass_table(device):
     from ase.data import atomic_masses
@@ -202,6 +195,17 @@ def collate_packed_compact(samples):
     """Transfer coordinates, labels, and small size metadata; build indices on device."""
     return collate_packed(samples, indices=False)
 
+
+def build_compact_indices(values, device):
+    """Index independent pair blocks and diagonal blocks without dense matrices."""
+    sizes = torch.tensor(values, device=device, dtype=torch.long)
+    owners = torch.arange(len(values), device=device)
+    total_nodes = sum(values)
+    total_pairs = sum(n * (n - 1) // 2 for n in values)
+    node_owner = owners.repeat_interleave(sizes, output_size=total_nodes)
+    counts = sizes * (sizes - 1) // 2
+    pair_owner = owners.repeat_interleave(counts, output_size=total_pairs)
+    offsets = F.pad(sizes.cumsum(0), (1, 0))
     pair_offsets = F.pad(counts.cumsum(0), (1, 0))
     upper_offsets = F.pad(((3 * sizes) * (3 * sizes + 1) // 2).cumsum(0), (1, 0))
     t = torch.arange(total_pairs, device=device) - pair_offsets[pair_owner]
@@ -252,12 +256,6 @@ class PreppedPackedCollator:
         batch["compact_indices"] = build_compact_indices(sizes_tuple, "cpu")
         return batch
 
-
-def compact_loss(blocks, diagonal, upper, rotation, indices, loss_type="block_rmse", masses=None):
-    """Weight symmetric off-diagonal blocks twice and diagonal blocks once."""
-    def terms(prediction, ids, weights, mass_weights=None):
-        target = rotate_hessians(upper[ids], rotation)
-        error = prediction - target
 
 def prepare_batch(batch, seed=0, adapter=None, translation_scale=0.0,
                   rotation_sampling="uniform", include_molecules=True):
