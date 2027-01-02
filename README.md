@@ -37,8 +37,8 @@ Accept dataset access on [`andreasburger/HIP-OrbMol-OMol25`](https://huggingface
 from ase.build import molecule
 from hip_orb import HIPOrbPredictor, vibrational_frequencies_cm1
 
-# Auto-downloads HIP-Orb-DFT + RigidProjection; fast_inference enables Tensor-Core + CUDA Graph execution
-predictor = HIPOrbPredictor(device="cuda", fast_inference=True, precision_mode="fp16_accurate")
+# Auto-downloads HIP-Orb-DFT + RigidProjection; fast mixed-precision Tensor-Core + CUDA Graph inference is enabled by default on CUDA
+predictor = HIPOrbPredictor(device="cuda")
 
 atoms = molecule("CH3COOH")
 hessian = predictor.predict_atoms(atoms, charge=0, spin=1)  # (3N, 3N) in eV/A^2
@@ -50,7 +50,7 @@ freqs = vibrational_frequencies_cm1(hessian, atoms)         # signed cm^-1 (nega
 ```python
 from hip_orb import HIPOrb
 
-model = HIPOrb.from_checkpoint(device="cuda", fast_inference=True, precision_mode="fp16_accurate")
+model = HIPOrb.from_checkpoint(device="cuda")
 energies, forces, hessians = model.predict_energy_forces_hessian([atoms], project_rigid=True)
 ```
 
@@ -60,7 +60,7 @@ energies, forces, hessians = model.predict_energy_forces_hessian([atoms], projec
 import torch
 from hip_orb import HIPOrb, prepare_cartesian_hvp, evaluate_large_energy_forces
 
-model = HIPOrb.from_checkpoint(device="cuda", fast_inference=True, precision_mode="fp16_accurate")
+model = HIPOrb.from_checkpoint(device="cuda")
 
 # Tiled, activation-checkpointed O(N log N) energy and conservative forces
 energy_eV, forces = evaluate_large_energy_forces(model, positions, atomic_numbers)
@@ -74,7 +74,7 @@ hv = hvp_op.matvec(torch.randn(len(positions), 3, device="cuda", dtype=torch.flo
 
 - **Stage-1 distillation (1M steps on OMol25 autograd shards):** `python -m hip_orb.training.distill` using [`configs/hip_orb_omol25_distill.json`](configs/hip_orb_omol25_distill.json).
 - **Stage-2 DFT fine-tuning (3,500 steps with differentiable `RigidProjection` and replay):** `python -m hip_orb.training.finetune` using [`configs/hip_orb_omol25_dft_finetune.json`](configs/hip_orb_omol25_dft_finetune.json).
-- **DFT benchmark evaluation:** `python tools/eval_dft.py --checkpoint /path/to/head.pt --data /path/to/dft_validation.npz`.
+- **DFT benchmark evaluation:** `python tools/eval_dft.py --checkpoint /path/to/head.pt --ref /path/to/dft_validation.npz`.
 
 ## License
 

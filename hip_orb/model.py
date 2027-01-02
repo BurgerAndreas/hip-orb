@@ -1435,8 +1435,8 @@ class HIPOrb(nn.Module):
         self,
         *,
         backbone_dtype: str | torch.dtype = "fp16",
-        head_dtype: str | torch.dtype = "bf16",
-        precision_mode: str = "auto",
+        head_dtype: str | torch.dtype = "fp16",
+        precision_mode: str = "rescaled",
         use_compile: bool = True,
         use_cuda_graphs: bool = True,
         use_ragged_bucket_graphs: bool = True,
@@ -1744,12 +1744,12 @@ class HIPOrb(nn.Module):
         orb_weights_path: str | Path | None = None,
         repo_id: str = DEFAULT_HF_REPO_ID,
         filename: str = DEFAULT_HF_FILENAME,
-        fast_inference: bool = False,
-        precision_mode: str = "fp16_accurate",
+        fast_inference: bool | None = None,
+        precision_mode: str = "rescaled",
         apply_rigid_projection: bool = True,
         **fast_kwargs,
     ) -> HIPOrb:
-        """Load a pretrained HIP-Orb / HIP-Orb-DFT checkpoint (auto-downloading from Hugging Face by default)."""
+        """Load a pretrained HIP-Orb / HIP-Orb-DFT checkpoint (fast mixed-precision enabled by default on CUDA)."""
         if checkpoint_path is None:
             from huggingface_hub import hf_hub_download
 
@@ -1759,10 +1759,17 @@ class HIPOrb(nn.Module):
         if hc.get("head_type") not in ("cartesian_tensor_o3", "hip_orb") or int(hc.get("readout_version", 2)) != 2:
             raise ValueError(f"Unsupported checkpoint head_config on main: {hc.get('head_type')} (v={hc.get('readout_version')})")
 
-        if precision == "float32-highest" and torch.device(device).type == "cuda":
-            torch.backends.cuda.matmul.allow_tf32 = False
-            torch.backends.cudnn.allow_tf32 = False
-            torch.set_float32_matmul_precision("highest")
+        is_cuda = torch.device(device).type == "cuda"
+        use_fast = bool(is_cuda) if fast_inference is None else bool(fast_inference)
+        if is_cuda:
+            if (not use_fast) and precision == "float32-highest":
+                torch.backends.cuda.matmul.allow_tf32 = False
+                torch.backends.cudnn.allow_tf32 = False
+                torch.set_float32_matmul_precision("highest")
+            elif use_fast and str(precision_mode).lower() in ("auto", "rescaled", "bf16"):
+                torch.backends.cuda.matmul.allow_tf32 = True
+                torch.backends.cudnn.allow_tf32 = True
+                torch.set_float32_matmul_precision("high")
 
         model = cls.pretrained(
             device=device,
@@ -1797,15 +1804,17 @@ class HIPOrb(nn.Module):
                         if name in bshadow:
                             param.copy_(bshadow[name].to(device=device, dtype=param.dtype))
 
-        if apply_rigid_projection and saved.get("table") is not None:
+        if saved.get("table") is not None:
             model.rigid_table = torch.as_tensor(saved["table"], dtype=torch.float64).detach().clone()
+            model.rigid_gate_state = saved.get("gate")
 
         model.eval().requires_grad_(False)
-        if fast_inference:
-            has_tbl = apply_rigid_projection and getattr(model, "rigid_table", None) is not None
+        if use_fast:
+            has_tbl = bool(apply_rigid_projection and getattr(model, "rigid_table", None) is not None)
             model.enable_fast_inference(
                 precision_mode=precision_mode,
                 rigid_table=getattr(model, "rigid_table", None),
+                rigid_gate_state=getattr(model, "rigid_gate_state", None),
                 project_rigid=has_tbl,
                 **fast_kwargs,
             )

@@ -73,8 +73,8 @@ class HIPOrbPredictor:
         precision: str = "float32-highest",
         apply_rigid_projection: bool = True,
         rigid_projection_steps: int = 6,
-        fast_inference: bool = False,
-        precision_mode: str = "fp16_accurate",
+        fast_inference: bool | None = None,
+        precision_mode: str = "rescaled",
         **fast_kwargs,
     ) -> None:
         self.device = str(device)
