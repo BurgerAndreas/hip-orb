@@ -492,15 +492,17 @@ def predict_cartesian_hvp(
     node_owner = torch.zeros(n, device=device, dtype=torch.long)
 
     if use_fast:
-        from hip_orb.fast_inference import (
-            _eval_packed_equiv_linear,
-            _eval_tc_linear,
-            _fast_equiv_rms_norm,
+        from hip_orb.fast.head import _fast_equiv_rms_norm
+        from hip_orb.fast.ops import (
             csr_mp_infer_op,
             factored_head_gate_l0_silu_op,
-            get_gpu_arch,
             undir_pair_block_v2_infer_op,
             undir_pair_inv_v2_norm_infer_op,
+        )
+        from hip_orb.kernels.gemm import (
+            _eval_packed_equiv_linear,
+            _eval_tc_linear,
+            get_gpu_arch,
         )
 
         bb_vecs = (
@@ -651,7 +653,7 @@ def predict_cartesian_hvp(
     num_msg_dir = 2 * len(msg_i)
     if num_msg_dir > 262144:
         import triton
-        from hip_orb.cartesian_kernels import _csr_mp_fwd_kernel
+        from hip_orb.kernels.cartesian import _csr_mp_fwd_kernel
 
         mi = msg_i.long()
         mj = msg_j.long()
@@ -797,7 +799,7 @@ def predict_cartesian_hvp(
                 del hn, u_node, v_node, tr_node, agg
         del m_src_s, m_dst_s, m_r_s, m_u_s, m_env_s, dst_ptr_all, dst_counts
     elif use_fast:
-        from hip_orb.fast_inference import build_dst_csr_inference
+        from hip_orb.fast.ops import build_dst_csr_inference
 
         hi_fast = fast_pred.head_infer
         if len(msg_i) > 0:
@@ -1628,15 +1630,17 @@ def prepare_cartesian_hvp(
     node_owner = torch.zeros(n, device=device, dtype=torch.long)
 
     if use_fast:
-        from hip_orb.fast_inference import (
-            _eval_packed_equiv_linear,
-            _eval_tc_linear,
-            _fast_equiv_rms_norm,
+        from hip_orb.fast.head import _fast_equiv_rms_norm
+        from hip_orb.fast.ops import (
             csr_mp_infer_op,
             factored_head_gate_l0_silu_op,
-            get_gpu_arch,
             undir_pair_block_v2_infer_op,
             undir_pair_inv_v2_norm_infer_op,
+        )
+        from hip_orb.kernels.gemm import (
+            _eval_packed_equiv_linear,
+            _eval_tc_linear,
+            get_gpu_arch,
         )
 
         bb_vecs = (
@@ -1787,7 +1791,7 @@ def prepare_cartesian_hvp(
     num_msg_dir = 2 * len(msg_i)
     if num_msg_dir > 262144:
         import triton
-        from hip_orb.cartesian_kernels import _csr_mp_fwd_kernel
+        from hip_orb.kernels.cartesian import _csr_mp_fwd_kernel
 
         mi = msg_i.long()
         mj = msg_j.long()
@@ -1904,7 +1908,7 @@ def prepare_cartesian_hvp(
                 h = block.ffn(h + block.agg_lin(agg))
         del m_src_s, m_dst_s, m_r_s, m_u_s, m_env_s, dst_ptr_all, dst_counts
     elif use_fast:
-        from hip_orb.fast_inference import build_dst_csr_inference
+        from hip_orb.fast.ops import build_dst_csr_inference
 
         hi_fast = fast_pred.head_infer
         if len(msg_i) > 0:
